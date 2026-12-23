@@ -32,7 +32,8 @@ export abstract class Code extends Types {
   protected vars = new Map<ts.Symbol, () => Expr>()
   /** Values known from a check before: the place and what holds it. */
   protected known = new Map<string, () => Expr>()
-  private symbols = new Map<ts.Symbol, number>()
+  protected symbols = new Map<ts.Symbol, number>()
+  private places = 0
   /** May `return` leave the function here? */
   protected top = true
 
@@ -82,10 +83,12 @@ export abstract class Code extends Types {
   }
   protected nested<A>(f: () => A): A { return this.scoped(() => { this.top = false; return f() }) }
   protected bind(name: ts.Node, p: Param): void { const s = this.sym(name); if (s) this.vars.set(s, () => this.use(name, p)) }
+  /** From here on `s` is another place than before. */
+  protected another(s: ts.Symbol): void { this.symbols.set(s, this.places++) }
   /** The same text for the same place, whatever function it is mentioned in. */
   protected placed(e: ts.Expression): string {
     const x = this.strip(e), s = ts.isIdentifier(x) ? this.sym(x) : undefined
-    if (s) { if (!this.symbols.has(s)) this.symbols.set(s, this.symbols.size); return `#${this.symbols.get(s)}` }
+    if (s) { if (!this.symbols.has(s)) this.another(s); return `#${this.symbols.get(s)}` }
     if (ts.isPropertyAccessExpression(x)) return `${this.placed(x.expression)}.${x.name.text}`
     return ts.isElementAccessExpression(x) ? `${this.placed(x.expression)}[${this.placed(x.argumentExpression)}]` : x.getText()
   }
@@ -216,12 +219,14 @@ export abstract class Code extends Types {
       const name = this.need(d, x)
       return this.node(x, this.type(this.checker.getTypeOfSymbol(s!), x), { Call: { name, args: [] } })
     }
+    if (s && !this.inFiles(d) && ts.isIdentifier(x) && (x.text === "NaN" || x.text === "Infinity")) return this.number(x, Number(x.text))
     return this.no(x, `name ${x.getText()}`)
   }
   protected property(x: ts.PropertyAccessExpression): Expr {
     const o = x.expression, t = this.t(o), n = x.name.text, l = this.lib(x), number = () => this.type(this.checker.getNumberType(), x)
     if (l === "Option.none") return this.node(x, this.type(this.t(x), x), "None")
     if (l === "js.Number.MAX_SAFE_INTEGER") return this.number(x, Number.MAX_SAFE_INTEGER)
+    if (l === "js.Number.NaN" || l === "js.Number.POSITIVE_INFINITY") return this.number(x, l === "js.Number.NaN" ? NaN : Infinity)
     if (l === "js.Math.PI") return this.number(x, Math.PI)
     if (l) return this.no(x, l)
     if (this.meant(x)) return this.name(x)

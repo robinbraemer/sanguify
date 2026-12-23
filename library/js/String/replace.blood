@@ -5,8 +5,8 @@ pub fn replace_first(s: str, part: str, by: str) -> str {
     "${s[0..at]}${replace_filled(by, s, at, end)}${s[end..s.len()]}"
 }
 
-/// What stands for the match `s[at..end]`: `$$$$` is a dollar, `$$&` the match, `$$`` what is before
-/// it and `$$'` what is behind it.
+/// What stands for the match `s[at..end]`: two dollars are one, a dollar with `&` is the match, with a backtick
+/// what is before it and with `'` what is behind it.
 pub fn replace_filled(by: str, s: str, at: u64, end: u64) -> str {
     let out = ""
     let done: u64 = 0

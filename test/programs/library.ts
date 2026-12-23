@@ -78,6 +78,21 @@ const repeatWith = (n: number, f: (i: number) => string, between = "-"): string 
 }
 const lines = (n: number, s: string): string => repeatWith(n % 5, (i) => `${s}${i}`) + repeatWith(2, (i) => `${i * n}`, "|") + repeatWith(2, label, s)
 
+// a function of the library as an argument of itself
+const joined = (a: string): string => [["x", "y"].join("+" + a), "z"].join("-")
+const replaced = (s: string, t: string): string => s.replace(t + "a", "1").replace("b", "2")
+const added = (xs: ReadonlyArray<string>): Array<string> => xs.concat(["z", ""]).concat(xs)
+const zipped = (a: Option.Option<number>, b: Option.Option<number>, c: Option.Option<number>): Option.Option<number> =>
+  Option.zipWith(Option.zipWith(a, b, (x, y) => x - y), Option.zipWith(b, c, (x, y) => x * y), (x, y) => x - 2 * y)
+
+// steps inside an argument, results nobody wants, lists of lists, numbers that no integer holds
+const placed = <A, B>(xs: ReadonlyArray<A>, f: (a: A, i: number) => B): Array<B> => { const out: Array<B> = []; let i = 0; for (const a of xs) out.push(f(a, i++)); return out }
+const products = (xs: ReadonlyArray<number>): Array<number> => placed(xs, (x, i) => x * i)
+const unused = (n: number) => Effect.gen(function* () { let runs = 0; yield* Effect.sync(() => { runs++; return runs }).pipe(Effect.when(Effect.succeed(n > 0))); return n + runs })
+const lengths = (x: number): number => { let n = 0; for (const a of [[x], []]) n += a.length + 1; return n }
+const beyond = (n: number): number => n > 9 ? 1e20 : n > 5 ? NaN : n < -5 ? -Infinity : n
+const edge = (n: number): boolean => n / 2 === 9007199254740992
+
 // what is handed over has functions of its own, and a whole number falls back to a fraction
 const under = (xs: ReadonlyArray<number>, ys: ReadonlyArray<number>): number => xs.findIndex((x) => ys.every((y) => y > x) && x !== 4)
 const nearest = (xs: ReadonlyArray<number>, i: number, x: number): number => xs.at(i / 2) ?? x / 3

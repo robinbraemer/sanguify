@@ -20,6 +20,7 @@ const num = (d: number): string => {
     // entries of the library, with positions that can be fractions, negative or NaN
     () => `(xs.at(${small(l())}) ?? ${l()})`, () => `xs.slice(${place()}, ${place()}).length`, () => `(xs.find((v) => v > ${l()}) ?? ${l()})`,
     () => `xs.findIndex((v) => ${bool(d - 1)} && v !== ${rnd(9)})`, () => `xs.flatMap((v) => v > ${rnd(9)} ? [v, ${l()}] : []).length`, () => `(${text(d - 1)}).indexOf(${text(0)})`,
+    () => `(Number.isNaN(${l()}) ? ${pick(["NaN", "Infinity", "1e20", "9007199254740992"])} : ${l()})`, () => `[xs, [${l()}], []].concat([xs]).length`,
     // generic functions
     () => `either(${bool(d - 1)}, ${l()}, ${l()})`, () => `apply(${l()}, (v) => v - ${l()})`
   ])()
@@ -32,6 +33,8 @@ const bool = (d: number): string => {
 }
 const text = (d: number): string => d === 0 ? pick(["t", '"k"', "u"]) : pick([() => `\`${"${"}${num(d - 1)}}|${"${"}${text(d - 1)}}\``, () => `${text(d - 1)} + ${text(d - 1)}`, () => `(${bool(d - 1)} ? ${text(d - 1)} : ${text(d - 1)})`,
   () => `${text(0)}.slice(${pick(["1", "-1", "a % 5", "t.length - 2"])}, ${pick(["3", "-1", "b % 9"])})`, () => `${text(0)}.padStart(c % 9, ${text(0)})`, () => `(${text(d - 1)}).trim()`,
+  // a function of the library inside itself
+  () => `(${text(d - 1)}).replace(${text(rnd(d))}, ${text(rnd(d))})`, () => `[[${text(rnd(d))}, "z"].join(${text(rnd(d))}), ${text(d - 1)}].join(${text(rnd(d))})`,
   () => `either(${bool(d - 1)}, ${text(d - 1)}, ${text(d - 1)})`, () => `apply(${num(d - 1)}, (v) => \`\${v}\`)`])()
 const PARAMS = "a: number, b: number, c: number, x: number, y: number, p: boolean, q: boolean, t: string, u: string, xs: ReadonlyArray<number>"
 const fn = (i: number): string => {

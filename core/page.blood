@@ -298,7 +298,8 @@ priv fn Page.full(p: Page, o: Out, depth: u64, used: u64) -> str {
         .While { cond, steps } => "$lead${p.wrapped(cond, 1, depth, next)} ${p.block(steps, depth)}",
         .Loop { start, steps, .. } => "$lead${p.at(start, depth, next)}) ${p.block(steps, depth)}",
         .Leave { value, .. } => if value is .Some(v) { "$lead${p.at(v, depth, next)}" } else { lead },
-        _ => p.flat(o) ?? "",
+        .Run { id, args } => "${p.names.get(id)}(${p.items(args, depth, used)})",
+        .Name(_) | .Var(_) | .Number { .. } => p.flat(o) ?? "",
     }
 }
 

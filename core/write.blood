@@ -262,7 +262,10 @@ pub fn Writer.steps(c: Writer, mut f: Work, e: Expr, goal: Goal) -> Vec<Out> {
         _ => {
             if !quiet { return opened(c.own(mut f, e, goal.want)) }
             if e.ty is .Unit || e.ty is .Never { return opened(c.val(mut f, e, .Unit)) }
-            one(.Drop(c.val(mut f, e, e.ty)))
+            // what is wrapped may do something, the wrapping doesn't
+            if e.kind is .Some { value } { return c.steps(mut f, value, goal) }
+            if e.kind is .None { return [] }
+            one(.Drop(c.bare(mut f, e, e.ty)))
         }
     }
 }
@@ -395,8 +398,9 @@ priv fn Writer.list(c: Writer, mut f: Work, of: Expr, mut out: Vec<Out>, again: 
     let steps = opened(c.val(mut f, of, of.ty))
     let last = steps.pop() ?? word("")
     for x in steps { out.push(x.clone()) }
-    let empty = last is .List(items) && items.len() == 0
-    if is_place(of) || last is .Var(_) || !again && !empty { return c.closed(last, of.ty) }
+    // without a type of its own, a list of lists would have elements of a fixed length
+    let typed = last is .List(items) && (items.len() == 0 || items.any({ x => x is .List(_) }))
+    if is_place(of) || last is .Var(_) || !again && !typed { return c.closed(last, of.ty) }
     let id = f.fresh("items")
     out.push(.Let { id: id, ty: if last.is_open() { c.ty(of.ty) } else { "" }, value: last })
     name(id)
@@ -857,7 +861,11 @@ pub fn Writer.val(c: Writer, mut f: Work, e: Expr, want: Type) -> Out {
     match e.kind {
         .Unit => word("()"),
         .Bool { value } => word(if value { "true" } else { "false" }),
-        .Number { text } => digits(if float && whole(text) { "$text.0" } else { text.clone() }),
+        .Number { text } => match text {
+            "NaN" => word("std.f64.NAN"),
+            "Infinity" => word("std.f64.INFINITY"),
+            _ => digits(if float && !text.contains(".") && !text.contains("e") { "$text.0" } else { text.clone() }),
+        },
         .Text { value } => .Text([.Words(value.clone())]),
         .Join { .. } => c.text(mut f, e, ""),
         .Var { id } => fit(c.variable(mut f, e, id), mine, float),

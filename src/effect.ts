@@ -410,6 +410,7 @@ export class Reader extends Code {
         const a = args[i], s = this.sym(p.name)!
         if (!a) { this.stands = stands; try { return this.argument(undefined, t, p.initializer, at) } finally { this.stands = old } }
         const value = isReady(a) ? a.make() : this.argument(a, t, undefined, at)
+        stands.delete(s)
         if (!defaults.some((e) => mentions(e, s))) return value
         if (!isReady(a) && this.isSimple(a)) { stands.set(s, a); return value }
         const v = this.param((p.name as ts.Identifier).text, this.type(t, p))
@@ -461,14 +462,17 @@ export class Reader extends Code {
   }
   private inPlace(f: Lambda, args: ReadonlyArray<ts.Expression | Ready>, types: ReadonlyMap<ts.Type, ts.Type>, to: ts.Type, at: ts.Expression, short: string): Expr {
     if (this.depth > 40) return this.no(at, `${short}: entry that needs itself`)
-    const old = [this.stands, this.effects, this.bound, this.shapes, this.site] as const, effect = this.kind(to) === "Effect", brief = !effect && this.isShort(f, args)
+    const old = [this.stands, this.effects, this.bound, this.shapes, this.site, this.symbols] as const, effect = this.kind(to) === "Effect", brief = !effect && this.isShort(f, args)
     const steps: Expr[] = [], stands = new Map(this.stands), effects = new Map(this.effects)
     this.depth++
+    this.symbols = new Map(this.symbols)
     try {
       return this.nested(() => {
         this.bound = new Map([...this.bound, ...types]); this.shapes = new Map(); this.site ??= at
         f.parameters.forEach((p, i) => {
           const a = args[i], s = this.sym(p.name) ?? this.no(p, "destructured parameter")
+          // this parameter means something else already if the call is an argument of the same function
+          stands.delete(s); effects.delete(s); this.another(s)
           if (!a) {
             if (p.initializer) stands.set(s, p.initializer)
             else if (p.questionToken) this.vars.set(s, () => this.node(p, this.type(this.t(p), p), "None"))
@@ -492,7 +496,7 @@ export class Reader extends Code {
       // a problem inside the entry is one of this call
       if (e instanceof Unsupported && e.at === f.getSourceFile() && e.at !== at.getSourceFile()) { this.site = old[4]; return this.again(at, `${short}: ${e.why}`, e.missing) }
       throw e
-    } finally { [this.stands, this.effects, this.bound, this.shapes, this.site] = old; this.depth-- }
+    } finally { [this.stands, this.effects, this.bound, this.shapes, this.site, this.symbols] = old; this.depth-- }
   }
   private again(at: ts.Node, why: string, missing: string | undefined): never {
     const f = at.getSourceFile()

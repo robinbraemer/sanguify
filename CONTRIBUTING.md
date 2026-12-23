@@ -24,9 +24,11 @@ export const empty = (xs: ReadonlyArray<string>): number => xs.findIndex((x) => 
 - What a method is called on is the first parameter. For Effect that is the form `Effect.mapError(self, f)`; transfuse sorts out pipes.
 - Parameters end up in people's code, so give them names you'd like to read there. An argument that may be left out gets a default: `end = xs.length`.
 - It may use other functions of the library. It must not call itself.
+- Effect hands the position to most functions for arrays as well: `f: (a: A, i: number) => B`.
+- A `for` loop has to count whole numbers. If a parameter may be a fraction, use `while`.
 - Options you don't handle are not in its parameters. Then transfuse refuses them instead of ignoring them.
 
-**The other functions are the proof.** Each calls the original the way a program would. Transfuse runs them as TypeScript, with the real function, and as Blood, with your entry, on several hundred inputs: empty lists, `NaN`, emoji and random values. So give them parameters that reach every branch, and use the function with different types.
+**The other functions are the proof.** Each calls the original the way a program would. Transfuse runs them as TypeScript, with the real function, and as Blood, with your entry, on several hundred inputs: empty lists, `NaN`, emoji and random values. So give them parameters that reach every branch, use the function with different types, and call it once inside itself. Arrays and texts have no `.pipe`, so write `pipe(xs, Array.take(2))`.
 
 Numbers are tried twice. Transfuse uses integers where it can, but the next program may pass `x / 2` or `NaN`, so your entry has to be right for those too, or be refused.
 
@@ -46,11 +48,11 @@ import { blood } from "transfuse"
 export const startsWith = (s: string, start: string): boolean => blood(".starts_with", s, start)
 ```
 
-`.starts_with` is a method of the first argument, `std.text.lower` a function by its path. With numbers, write down the types, because Blood has several kinds: `blood("library.slice(str, i64, i64) -> str", s, start, end)`.
+`.starts_with` is a method of the first argument, `std.text.lower` a function by its path. With numbers, write down the types, because Blood has several kinds: `blood("library.slice(str, i64, i64) -> str", s, start, end)`. A parameter of the type `f64` takes integers too, so it is the one for numbers that may be fractions or `NaN`.
 
 `library.` stands for your own Blood code in a file beside the entry, as in [`slice.ts`](library/js/String/slice.ts) and [`slice.blood`](library/js/String/slice.blood). The names of its functions start with the name of the entry. It can only compute: without `needs`, Blood doesn't let it reach files, the network or the screen.
 
-Look out for what the two languages count differently. JavaScript measures text in UTF-16 units, Blood in bytes, and even `trim` and `toUpperCase` disagree about some characters. If a case can't be right, stop the program there. Never return something else.
+Look out for what the two languages count differently. JavaScript measures text in UTF-16 units, Blood in bytes, and even `trim` and `toUpperCase` disagree about some characters. If a rare case can't be right, stop the program there with `requires` or `assert`, and keep it out of the proof: to the comparison a stop is a difference. Never return something else. If a common case can't be right, there should be no entry, because a refusal is better than a program that stops.
 
 ## When it can't be an entry
 
