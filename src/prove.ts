@@ -31,7 +31,7 @@ export const prove = async (file: string, out: string): Promise<Proof> => {
   for (const [n, why] of r.skipped) bad.push(`${n} could not be compared, ${why}`)
   for (const x of r.rows) {
     if (x.differ > 0) bad.push(`${x.name} differs for ${x.differ} of ${x.inputs} inputs: ${x.shortest}`)
-    else if (x.inputs < ENOUGH && x.takes > 0) bad.push(`${x.name} was compared on ${x.inputs} inputs only${r.notes.filter((n) => n.startsWith(`${x.name}:`)).map((n) => `, ${n.slice(x.name.length + 2)}`).join("")}`)
+    else if (x.inputs < ENOUGH && x.takes > 0) bad.push(`${x.name} was compared on ${x.inputs} inputs only${[...r.notes, ...r.stops].filter((n) => n.startsWith(`${x.name}:`)).map((n) => `, ${n.slice(x.name.length + 2)}`).join("")}`)
     else lines.push(`${x.name}: ${x.inputs} inputs, all the same`)
   }
   // a caller may have fractions where the proof got by with integers

@@ -24,6 +24,8 @@ pub struct Work {
     pub wanted: Map<u64, str>
     pub refused: Vec<Refusal>
     pub exact: bool
+    /// Does it look something up at a position that may be no whole number?
+    pub positions: bool
     priv next: u64
     priv file: str
     priv within: str
@@ -40,7 +42,7 @@ pub struct Work {
 
 pub fn Writer.work(c: Writer, f: Function, within: str, next: u64) -> Work {
     let work = Work {
-        uses: Uses.of(c.p, c.w, f), result: f.result.clone(), wanted: Map.new(), refused: [], exact: false, next: next, file: f.file.clone(), within: within.clone(),
+        uses: Uses.of(c.p, c.w, f), result: f.result.clone(), wanted: Map.new(), refused: [], exact: false, positions: false, next: next, file: f.file.clone(), within: within.clone(),
         parts: Map.new(), wholes: Map.new(), makes: Map.new(), same: Map.new(), counters: Set.new(),
     }
     for x in f.params { work.wanted.insert(x.id, x.name.clone()) }
@@ -447,6 +449,10 @@ priv fn Writer.position(c: Writer, mut f: Work, e: Expr) -> Out {
     if natural(e) { return c.size(mut f, e) }
     if e.kind is .Binary { op, left, right } && op is .Subtract && left.kind is .Length(_) && natural(right) {
         return .Binary { op: "-", left: c.size(mut f, left), right: c.size(mut f, right) }
+    }
+    if c.is_float(e) {
+        f.positions = true
+        return .Call { name: POSITION, args: one(c.val(mut f, e, FLOAT)) }
     }
     .Method { of: c.bare(mut f, e, INT), name: "to_u64", args: [] }
 }

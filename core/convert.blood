@@ -3,6 +3,8 @@ namespace core
 
 const STDIO: str = "std.sys.Stdio"
 const TASKS: str = "std.tasks.Tasks"
+/// The function that turns a float into a position.
+pub const POSITION: str = "whole_position"
 
 pub fn convert(given: Program) -> Converted {
     let p = given.with_code()
@@ -11,6 +13,7 @@ pub fn convert(given: Program) -> Converted {
     c.names = c.all_names()
     let extras = Extras.of(c)
     let out = Converted { text: "namespace ${p.name}\n", exact: false, refused: [], types: [c.decl(d) for d in p.types], functions: [], gaps: [], unfit: [], fields: [] }
+    let positions = false
     for d in p.types { for x in d.cases { for m in x.fields { out.fields.push(Renamed { name: m.name.clone(), blood: snake(m.name) }) } } }
     // where a function starts to number its own variables
     let next = p.next
@@ -21,19 +24,22 @@ pub fn convert(given: Program) -> Converted {
         let needs = extras.of_layer(l.name)
         out.text.push("\npub layer ${l.name}: ${l.service}${row("needs", needs)} {\n")
         if needs.contains(TASKS) { forks = true }
-        for f in l.operations { out.text.push(c.function_text(f, l.name, 1, false, false, [], next, mut out)) }
+        for f in l.operations { out.text.push(c.function_text(f, l.name, 1, false, false, [], next, mut out, mut positions)) }
         out.text.push("}\n")
     }
     let written: Set<str> = Set.new()
     for f in p.functions {
         if !written.insert((c.names.lookup(f.name) ?? f.name).clone()) { continue }
         let needs = extras.of_function(f)
-        if f.body.kind is .Elsewhere { .. } { c.gap(f, next, mut out) } else { out.text.push("\n${c.function_text(f, f.name, 0, f.name == "main", forks, needs, next, mut out)}") }
+        if f.body.kind is .Elsewhere { .. } { c.gap(f, next, mut out) } else { out.text.push("\n${c.function_text(f, f.name, 0, f.name == "main", forks, needs, next, mut out, mut positions)}") }
         out.functions.push(Signature {
             name: f.name.clone(), blood: c.names.lookup(f.name) ?? "",
             params: [Argument { ty: c.settled(x.ty), changes: changes(f, x.id) } for x in f.params], result: c.settled(f.result),
             fails: f.fails.clone(), needs: f.needs.clone(), prints: needs.contains(STDIO),
         })
+    }
+    if positions {
+        out.text.push("\n/// Behind every list if `x` is no position, because nothing is there.\nfn $POSITION(x: f64) -> u64 { if x >= 0.0 && x.floor() == x { x.to_u64() } else { std.u64.MAX } }\n")
     }
     out
 }
@@ -41,6 +47,7 @@ pub fn convert(given: Program) -> Converted {
 /// Every function gets a name of its own, equal copies of a generic one share theirs.
 priv fn Writer.all_names(c: Writer) -> Map<str, str> {
     let used: Set<str> = Set.new()
+    let _ = used.insert("$POSITION")
     let out: Map<str, str> = Map.new()
     let copies: Map<str, str> = Map.new()
     // code that is written already keeps its name
@@ -144,7 +151,7 @@ priv fn only(e: Expr) -> Expr {
 }
 
 /// `forks`: a layer uses threads itself.
-priv fn Writer.function_text(c: Writer, f: Function, within: str, depth: u64, main: bool, forks: bool, needs: Vec<str>, next: u64, mut out: Converted) -> str {
+priv fn Writer.function_text(c: Writer, f: Function, within: str, depth: u64, main: bool, forks: bool, needs: Vec<str>, next: u64, mut out: Converted, mut positions: bool) -> str {
     let work = c.work(f, within, next)
     let goal = Goal { want: f.result.clone(), tail: true }
     let grants = needs.clone()
@@ -158,6 +165,7 @@ priv fn Writer.function_text(c: Writer, f: Function, within: str, depth: u64, ma
     } else { c.steps(mut work, f.body, goal) }
     for r in work.refused { out.refused.push(r.clone()) }
     if work.exact { out.exact = true }
+    if work.positions { positions = true }
     let page = Page { names: Names.of(work.wanted, [x.id for x in f.params], steps) }
     let params = ["${if changes(f, x.id) { "mut " } else { "" }}${page.names.get(x.id)}: ${c.ty(x.ty)}" for x in f.params]
     let name = if depth > 0 { snake(f.name) } else { c.names.lookup(f.name) ?? "" }

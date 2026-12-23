@@ -145,6 +145,8 @@ todo.push(() => expect("inside the library", "inside_the_library.ts:14: for loop
 todo.push(() => expect("functions in functions", "several places", `${HEAD}const twice = (n: number, f: (n: number) => boolean): boolean => f(n) && f(n + 1)
 const a = (xs: ReadonlyArray<number>, n: number): boolean => twice(n, (x) => xs.every((y) => y > x))
 Effect.runPromise(Console.log(\`\${a([1], 2)}\`))\n`))
+todo.push(() => expect("a step that would be left out", "`continue` in a for loop", `${HEAD}const a = (n: number): number => { let s = 0; for (let i = n; i > 0; i--) { if (i % 3 === 0) continue; s += i } return s }\nEffect.runPromise(Console.log(\`\${a(5)}\`))\n`))
+todo.push(() => expect("a loop without an end", "without all of its three parts", `${HEAD}const a = (n: number): number => { for (let i = 0; ; i++) if (i * i > n) return i }\nEffect.runPromise(Console.log(\`\${a(5)}\`))\n`))
 for (const f of todo) await f()
 const all = todo.length
 console.log(`refusals: ${all - bad} of ${all} as expected`)

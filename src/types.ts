@@ -255,7 +255,7 @@ export class Types {
     if (this.isText(t)) return "Text"
     if (t.flags & F.Never) return "Never"
     if (this.isUnit(t)) return "Unit"
-    const arg = (i: number) => this.type(this.args(t)[i] ?? this.no(at, `library type ${this.show(t)}`), at)
+    const arg = (i: number) => this.type(this.args(t)[i] ?? this.no(at, `type ${this.show(t)}`), at)
     const k = this.kind(t)
     if (k === "Option") return { Option: { of: this.type(this.optionArg(t), at) } }
     if (k === "Array") return { List: { of: arg(0) } }
@@ -273,7 +273,7 @@ export class Types {
     if (t.flags & F.Object || this.isPlain(t)) return { Named: { name: this.record(t, at) } }
     return this.no(at, `type ${this.show(t)}`)
   }
-  show(t: ts.Type): string { return this.checker.typeToString(t).slice(0, 60) }
+  show(t: ts.Type): string { const s = this.checker.typeToString(t, undefined, ts.TypeFormatFlags.NoTruncation); return s.length > 200 ? `${s.slice(0, 200)} ..` : s }
   private single(e: ts.Type, at: ts.Node): Type {
     const xs = this.errors(e, at)
     return xs.length === 1 ? { Named: { name: xs[0]!.name } } : xs.length === 0 ? "Never" : this.no(at, "exit with several error types")
@@ -295,7 +295,7 @@ export class Types {
     const old = this.shapes.get(t)
     if (old !== undefined) return old
     const d = t.symbol?.declarations?.[0]
-    if (!this.isPlain(t) && d && !this.inFiles(d)) return this.no(at, `library type ${this.show(t).slice(0, 40)}`)
+    if (!this.isPlain(t) && d && !this.inFiles(d)) return this.no(at, `type ${this.show(t)} of a library`)
     if (d && ts.isClassDeclaration(d) && d.members.length > 0) return this.no(at, "class with members")
     const own = (s: ts.Symbol | undefined) => s && !s.name.startsWith("__") && s.declarations?.some((d) => this.inFiles(d)) ? s.name : undefined
     const parts = this.fields(t).map((p) => p.name.split(/[^A-Za-z0-9]+/).map((w) => w.slice(0, 1).toUpperCase() + w.slice(1)).join(""))

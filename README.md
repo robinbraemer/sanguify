@@ -6,10 +6,10 @@
 $ transfuse examples/perf.ts
 
   3 functions converted to transfused/perf/main.blood
-  518 checks against your TypeScript: all identical
+  561 checks against your TypeScript: all identical
 
-  before    966 ms   437 MB   needs Bun
-  after      28 ms    49 MB   one file, 218 KB
+  before    1.00 s   433 MB   needs Bun
+  after      31 ms    49 MB   one file, 218 KB
 ```
 
 Don't ask your agent to rewrite everything. Give it a head start:
@@ -63,7 +63,7 @@ Services, layers and typed errors stay what they were. There is no JavaScript en
 
 ## Why not let an agent rewrite it?
 
-- **It's proven, not promised.** Transfuse runs your functions as TypeScript and as Blood on the same inputs: first the nasty ones like `-0`, `NaN`, empty lists and emoji, then random ones. If a result differs, you get the shortest input that shows it.
+- **It's proven, not promised.** Transfuse runs your functions as TypeScript and as Blood on the same inputs: first the nasty ones like `-0`, `NaN`, empty lists and emoji, then ones made from the words in your code to take it through its branches. If a result differs, you get the shortest input that shows it. If no input came by a place, you are told.
 - **It never guesses.** Code without an exact counterpart is left out, with the file, the line and the reason. That is where your agent takes over.
 - **It costs no tokens** and gives the same result every time.
 

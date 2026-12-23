@@ -33,7 +33,8 @@ interface Target { readonly name: string; readonly at: ts.Node & { readonly name
 class Inputs {
   rand = random(1)
   /** What the function at hand asks for. */
-  words: Words = { texts: [], numbers: [], patterns: [] }
+  words: Words = { texts: [], numbers: [] }
+  private last = 0
   private readonly decls: ReadonlyMap<string, TypeDecl>
   private readonly names: ReadonlyMap<string, string>
   constructor(private readonly r: Result) {
@@ -86,9 +87,11 @@ class Inputs {
   }
   value(s: Slot, depth = 0): unknown {
     const go = (x: Slot) => this.value(x, depth + 1), t = this.types.wide(s.t)
+    // nothing but words
+    if (typeof s.ty === "object" && "List" in s.ty && s.ty.List.of === "Text" && !this.inside(s).t.isUnion() && this.rand() < 0.4) return Array.from({ length: 1 + this.int(4) }, () => this.word())
     if (this.rand() < 0.15) return this.pick(this.specials(s, 1))
     if (s.ty === "Bool") return this.rand() < 0.5
-    if (s.ty === "Text") return s.t.isUnion() || s.t.isStringLiteral() ? this.pick(this.specials(s, 1)) : this.rand() < 0.4 ? this.phrase() : Array.from({ length: this.int(12) }, () => this.pick([..."abcxyzAB019 ,.-_äöß€😀"])).join("")
+    if (s.ty === "Text") return s.t.isUnion() || s.t.isStringLiteral() ? this.pick(this.specials(s, 1)) : this.rand() < 0.5 ? this.rand() < 0.6 ? this.word() : this.phrase() : Array.from({ length: this.int(12) }, () => this.pick([..."abcxyzAB019 ,.-_äöß€😀"])).join("")
     if (typeof s.ty !== "object") return undefined
     if ("Number" in s.ty) return s.ty.Number.slot === 1
       ? this.pick([() => this.rand() * 1000, () => (this.rand() - 0.5) * 10 ** (this.int(30) - 10), () => this.int(2000) / 4 - 100])()
@@ -104,14 +107,18 @@ class Inputs {
 
   /** A word of the code, or one that a pattern in it looks for. */
   private word(): string {
-    const { texts, patterns } = this.words, i = this.int(texts.length + patterns.length)
-    return texts.length + patterns.length === 0 ? this.pick(STRINGS) : i < texts.length ? texts[i]! : sample(patterns[i - texts.length]!, (n) => this.int(n))
+    const { texts } = this.words
+    if (texts.length === 0) return this.pick(STRINGS)
+    // what stands close together in the code often belongs together in the input
+    this.last = this.rand() < 0.6 ? Math.min(texts.length - 1, Math.max(0, this.last + this.int(13) - 6)) : this.int(texts.length)
+    const w = texts[this.last]!
+    return typeof w === "string" ? w : sample(w, (n) => this.int(n))
   }
   private phrase(): string { return Array.from({ length: 1 + this.int(4) }, () => this.word()).join(this.pick([" ", " ", ""])) }
   private near(v: string): string {
     const at = this.int(v.length + 1), to = Math.min(v.length, at + 1 + this.int(5)), parts = v.split(" ")
     const out = this.pick([
-      () => this.word(), () => this.phrase(), () => v.slice(0, at) + this.word() + v.slice(at), () => `${v} ${this.word()}`, () => `${this.word()} ${v}`,
+      () => this.word(), () => this.word(), () => this.phrase(), () => v.slice(0, at) + this.word() + v.slice(at), () => `${v} ${this.word()}`, () => `${this.word()} ${v}`,
       () => v.slice(0, at) + v.slice(to), () => v.slice(0, to) + v.slice(at), () => v.slice(0, at) + this.pick([..." ,.-_=\"'\\\n01aZä😀"]) + v.slice(to),
       () => parts.with(this.int(parts.length), this.word()).join(" ")
     ])().slice(0, 400)
@@ -148,24 +155,23 @@ class Inputs {
   }
   /** Looks for inputs that take the original somewhere new, starting from `first`. In the end come some that are close to all of them. */
   async explore(o: Original, t: Target, first: ReadonlyArray<unknown[]>, room: number, tries: number): Promise<unknown[][]> {
-    const good: unknown[][] = [], kept: unknown[][] = [], ends = new Set<string>()
+    const good: unknown[][] = [], kept: unknown[][] = []
     let slow = 0
     const fresh = async (args: unknown[]): Promise<boolean> => {
       const a = await o.call({ name: t.name, round: t.name, effect: t.effect, args })
       if (a === undefined) { slow++; return false }
-      const kind = a.kind === "defect" ? "" : outcome(decode(a.value)), seen = ends.has(kind)
-      ends.add(kind)
-      return a.kind !== "defect" && (a.fresh.length > 0 || !seen)
+      return a.fresh.length > 0
     }
     const end = performance.now() + PATIENCE
     for (const args of first) if (await fresh(args)) good.push(args)
     if (t.params.length === 0 || good.length === 0) return []
     const next = (): unknown[] => {
+      if (this.rand() < 0.3) return t.params.map((p) => this.value(p))
       let args = this.pick(good)
       for (let i = 0; i <= this.int(3); i++) { const j = this.int(args.length); args = args.with(j, this.change(args[j], t.params[j]!)) }
       return args
     }
-    for (let i = 0, since = 0; i < tries && since < tries / 4 && slow < 5 && kept.length < room && performance.now() < end; i++, since++) {
+    for (let i = 0, since = 0; i < tries && since < tries / 6 && slow < 5 && kept.length < 4 * room && performance.now() < end; i++, since++) {
       const args = next()
       if (await fresh(args)) { good.push(args); kept.push(args); since = 0 }
     }
@@ -182,6 +188,7 @@ class Inputs {
   /** `v` as the Blood literal of the type, or an error when the type has no room for it. */
   literal(v: unknown, s: Slot): string {
     const { ty } = s
+    if ((v === undefined || v === null) && typeof ty === "object" ? !("Option" in ty) : v === undefined && (ty === "Bool" || ty === "Text")) throw new Nothing("nothing where its type says otherwise")
     if (ty === "Bool") return String(v)
     if (ty === "Text") return this.text(v as string)
     if (typeof ty !== "object") return "()"
@@ -226,12 +233,12 @@ class Inputs {
   }
 }
 /** How long to look for new inputs for one function, in milliseconds. */
-const PATIENCE = 1000
-/** What kind of result it is. */
-const outcome = (v: unknown): string => typeof v === "boolean" || v === undefined ? String(v) : Array.isArray(v) ? `list ${Math.min(v.length, 3)}` : typeof v === "object" && v !== null ? `${(v as { _tag?: string })._tag}` : v === "" ? "empty" : typeof v
+const PATIENCE = 2000
 
 class Misfit extends Error {}
 class NoLiteral extends Error {}
+/** The original read something that isn't there. Blood stops at such a place. */
+class Nothing extends Error {}
 class NoLayer extends Error {}
 const noLayer = (service: string): never => { throw new NoLayer(`no layer for ${service}`) }
 
@@ -284,14 +291,14 @@ class Original {
 
 export interface Row { readonly name: string; readonly takes: number; /** Does it take integers? */ readonly numbers: boolean; readonly inputs: number; readonly differ: number; readonly shortest: string | undefined; readonly beyond: number; readonly zeros: number }
 /** `used` names the entries of the library that took part, `blood` is what was compared. */
-export interface Report { readonly used: ReadonlySet<string>; readonly blood: string; readonly rows: ReadonlyArray<Row>; readonly skipped: ReadonlyArray<readonly [string, string]>; readonly notes: ReadonlyArray<string>; /** Branches of the compared functions that no input came by. */ readonly missed: ReadonlyArray<Place>; readonly error: string | undefined }
+export interface Report { readonly used: ReadonlySet<string>; readonly blood: string; readonly rows: ReadonlyArray<Row>; readonly skipped: ReadonlyArray<readonly [string, string]>; readonly notes: ReadonlyArray<string>; /** Where Blood stops and the original goes on, or both do. */ readonly stops: ReadonlyArray<string>; /** Branches of the compared functions that no input came by. */ readonly missed: ReadonlyArray<Place>; readonly error: string | undefined }
 
 /** How many groups of checks go into one program. */
 const PART = 400
 
 /** Compares every function of `file`; the generated test package goes to `dir`. */
 export const compare = async (file: string, dir: string, { cases = 300, seed = 1, native = false, floats = false, library = undefined as string | undefined, gaps = undefined as { readonly file: string; readonly name: string } | undefined } = {}): Promise<Report> => {
-  const notes: string[] = [], rows: Row[] = [], places: Place[] = [], reached = new Set<number>(), missed: Place[] = []
+  const notes: string[] = [], stops: string[] = [], rows: Row[] = [], places: Place[] = [], reached = new Set<number>(), missed: Place[] = []
   const name = gaps?.name ?? `${packageName(path.basename(file, ".ts"))}_${floats ? "floats" : "compare"}`, out = path.join(dir, name), r = await convert(file, name, { native, all: true, floats, ...(library ? { library } : {}), ...(gaps ? { written: fs.readFileSync(gaps.file, "utf8") } : {}) }), used = r.reader.used, blood = r.converted.text + r.library
   const byHand = new Set(gaps ? functionsOf(fs.readFileSync(gaps.file, "utf8")).map((w) => w.name) : [])
   const inputs = new Inputs(r), found = inputs.targets(byHand), skipped = r.refused.map((x): [string, string] => [x.within || path.basename(file), `${x.file}:${x.line}: ${x.why}`])
@@ -315,10 +322,10 @@ export const compare = async (file: string, dir: string, { cases = 300, seed = 1
       const add = (i: number, v: unknown, extreme: boolean) => all.push({ args: ps.map((p, j) => j === i ? v : inputs.value(p)), extreme })
       cols.forEach((col, i) => { for (const v of col) add(i, v, false) })
       for (let i = 0; i < (ps.length === 0 ? 1 : cases / 2); i++) add(-1, undefined, false)
-      for (const args of await inputs.explore(ts_, t, all.map((x) => x.args), cases / 2, cases * 20)) all.push({ args, extreme: false })
+      for (const args of await inputs.explore(ts_, t, all.map((x) => x.args), cases / 2, cases * 60)) all.push({ args, extreme: false })
       ps.forEach((p, i) => { if (typeof p.ty === "object" && "Number" in p.ty && p.ty.Number.slot === 0) for (const v of EXTREME_INTS) add(i, v, true) })
-      let blocks: string[] = [], thrown = 0, slow = 0, hidden = 0, large = 0
-      const flush = () => { if (blocks.length) chunks.push(`fn check__${chunks.length}() needs { std.sys.Stdio, std.tasks.Tasks${t.signature.needs.map((n) => `, ${n}`).join("")} } {\n${blocks.join("\n")}\n}`); blocks = [] }
+      let blocks: string[] = [], thrown = 0, slow = 0, hidden = 0, large = 0, nothing = 0
+      const flush = () => { if (blocks.length) chunks.push(`fn check__${chunks.length}(after__: i64) needs { std.sys.Stdio, std.tasks.Tasks${t.signature.needs.map((n) => `, ${n}`).join("")} } {\n${blocks.join("\n")}\n}`); blocks = [] }
       const first = chunks.length
       for (const { args, extreme } of all) {
         const shown = args.map(show).join(", ")
@@ -351,28 +358,32 @@ export const compare = async (file: string, dir: string, { cases = 300, seed = 1
           }
         } catch (e) {
           if (e instanceof Misfit) { list.push({ shown: `${shown} gives ${e.message}`, extreme: far }); blocks.push(`report__("${t.blood}", ${list.length - 1}, false)`); continue }
+          if (e instanceof Nothing) { nothing++; continue }
           if (!(e instanceof NoLiteral)) throw e // a fault of this test, not of the input
           hidden++; continue
         }
         list.push({ shown: `${shown} should give ${expected}`, extreme: far })
         came.forEach((k) => reached.add(k))
-        blocks.push(`std.sys.Stdio.write_out("@ ${t.blood} ${list.length - 1}\\n") ?? ()\n{\n${lets.join("\n")}\n    let ok: bool = ${test}\n    report__("${t.blood}", ${list.length - 1}, ok)\n}`)
+        blocks.push(`if after__ < ${list.length - 1} {\n    std.sys.Stdio.write_out("@ ${t.blood} ${list.length - 1}\\n") ?? ()\n${lets.join("\n")}\n    let ok: bool = ${test}\n    report__("${t.blood}", ${list.length - 1}, ok)\n}`)
         if (blocks.length >= 25) flush()
       }
       flush()
       const need = [...new Set(t.signature.needs)].map((n) => r.layers.get(n) ?? noLayer(n))
-      for (let i = first; i < chunks.length; i++) chunks[i] += `\nfn run__${i}() needs { std.sys.Stdio, std.tasks.Tasks } { ${need.length ? `provide { ${need.join(", ")} } { check__${i}() }` : `check__${i}()`} }`
+      for (let i = first; i < chunks.length; i++) chunks[i] += `\nfn run__${i}(after__: i64) needs { std.sys.Stdio, std.tasks.Tasks } { ${need.length ? `provide { ${need.join(", ")} } { check__${i}(after__) }` : `check__${i}(after__)`} }`
       tested.set(t.name, list)
       if (slow) notes.push(`${t.name}: ${slow} inputs skipped, the original takes too long`)
-      if (thrown) notes.push(`${t.name}: ${thrown} inputs skipped, the original throws there`)
+      if (thrown) stops.push(`${t.name}: ${thrown} inputs skipped, the original throws there`)
+      if (nothing) stops.push(`${t.name}: ${nothing} inputs skipped, the original reads something that isn't there and Blood stops`)
       if (large) notes.push(`${t.name}: ${large} inputs skipped, the result is too large to compare`)
       if (hidden) notes.push(`${t.name}: ${hidden} inputs skipped, no Blood literal for the result`)
     } catch (e) { if (!(e instanceof NoLayer)) throw e; skipped.push([t.name, e.message]) }
   }
   ts_.close()
   const entered = new Set(places.filter((_, i) => reached.has(i)).map((p) => `${p.file} ${p.within}`))
+  // without parameters there is nothing else to try
+  const only = new Set(found.filter((t) => t.params.length === 0).map((t) => t.name))
   // one line says enough
-  const open = new Map(places.flatMap((p, i) => reached.has(i) || !entered.has(`${p.file} ${p.within}`) ? [] : [[`${p.file}:${p.line}`, p] as const]).reverse())
+  const open = new Map(places.flatMap((p, i) => reached.has(i) || only.has(p.within) || !entered.has(`${p.file} ${p.within}`) ? [] : [[`${p.file}:${p.line}`, p] as const]).reverse())
   missed.push(...[...open.values()].reverse())
   const support = (from: number, to: number) => `fn report__(name: str, i: i64, ok: bool) needs { std.sys.Stdio } { if !ok { std.sys.Stdio.write_out("! $name $i\\n") ?? () } }
 /// Bit for bit, NaN equals itself. A result that differs only as -0 and 0 is counted on its own.
@@ -385,9 +396,10 @@ fn same__(a: f64, b: f64, id: str) -> bool needs { std.sys.Stdio } {
 }
 pub fn main() needs { std.sys.Stdio, std.sys.Env } {
     let from = std.num.parse_u64(std.os.args().get_cloned(0) ?? "0") ?? 0
+    let after__ = std.num.parse_i64(std.os.args().get_cloned(1) ?? "-1") ?? -1
     provide { std.tasks.PoolTasks } {
 ${chunks.slice(from, to).map((_, n) => from + n).map((i) => `        if from <= ${i} { std.sys.Stdio.write_out("# ${i}\\n") ?? ()
-            run__${i}() }`).join("\n")}
+            run__${i}(if from == ${i} { after__ } else { -1 }) }`).join("\n")}
     }
 }`
   // Blood can't build a package with much more than a thousand functions, so many checks are several programs
@@ -401,20 +413,20 @@ ${chunks.slice(from, to).map((_, n) => from + n).map((i) => `        if from <= 
     return await build.exited === 0 ? undefined : said
   }))
   const refused = builds.find((b) => b !== undefined)
-  if (refused !== undefined) return { used, blood, rows, skipped, notes, missed, error: `Blood refuses the converted program:\n${refused.slice(0, 1500)}` }
+  if (refused !== undefined) return { used, blood, rows, skipped, notes, stops, missed, error: `Blood refuses the converted program:\n${refused.slice(0, 1500)}` }
   const by = new Map(found.map((t) => [t.blood, t.name])), bad: Array<{ name: string; i: number }> = [], ran = new Map<string, Set<number>>(), halves = new Map<string, number>(), lines: string[] = []
-  // a crash ends the process, so the rest starts again behind the group that crashed
-  for (const p of parts) for (let from = p.from; from < p.to;) {
-    const run = Bun.spawnSync(["./app", String(from)], { cwd: p.dir }), part = run.stdout.toString().trim().split("\n")
+  // a crash ends the process, so the rest starts again behind the input that crashed
+  for (const p of parts) for (let from = p.from, after = -1; from < p.to;) {
+    const run = Bun.spawnSync(["./app", String(from), String(after)], { cwd: p.dir }), part = run.stdout.toString().trim().split("\n")
     lines.push(...part)
     if (run.exitCode === 0) break
     const last = part.findLast((l) => l.startsWith("@ "))?.split(" "), at = Number(part.findLast((l) => l.startsWith("# "))?.slice(2) ?? NaN)
-    if (!last || Number.isNaN(at)) return { used, blood, rows, skipped, notes, missed, error: `the compared program does not run: ${run.stderr.toString().slice(0, 300)}` }
+    if (!last || Number.isNaN(at)) return { used, blood, rows, skipped, notes, stops, missed, error: `the compared program does not run: ${run.stderr.toString().slice(0, 300)}` }
     const fn = by.get(last[1]!)!, i = Number(last[2]), why = run.stderr.toString().trim().split("\n")[0]!.slice(0, 120)
     // half an emoji is text in JavaScript, Blood stops there instead of going on with something else
     if (why.includes("utf8_boundary") && /[\ud800-\udfff]/.test(tested.get(fn)![i]!.shown)) halves.set(fn, (halves.get(fn) ?? 0) + 1)
     else { bad.push({ name: fn, i }); notes.push(`${fn}: Blood stopped, ${why}`) }
-    from = at + 1
+    from = at; after = i
   }
   for (const l of lines) {
     const [mark, f, i] = l.split(" ")
@@ -423,13 +435,13 @@ ${chunks.slice(from, to).map((_, n) => from + n).map((i) => `        if from <= 
     if (mark === "!") bad.push({ name: n, i: Number(i) })
     ran.set(n, (ran.get(n) ?? new Set()).add(Number(i)))
   }
-  for (const [n, count] of halves) notes.push(`${n}: ${count} inputs cut an emoji in half, Blood stops there`)
+  for (const [n, count] of halves) stops.push(`${n}: ${count} inputs cut an emoji in half, Blood stops there`)
   const zeros = (n: string) => lines.filter((l) => l.startsWith("0 ") && by.get(l.split(" ")[1]!) === n).length
   for (const [n, list] of tested) {
     const mine = bad.filter((b) => b.name === n).map((b) => list[b.i]!).sort((a, b) => a.shown.length - b.shown.length)
     const real = mine.filter((x) => !x.extreme)
     rows.push({ name: n, takes: found.find((t) => t.name === n)!.params.length, numbers: JSON.stringify(found.find((t) => t.name === n)!.params.map((p) => p.ty)).includes('"slot":0'), inputs: ran.get(n)?.size ?? 0, differ: real.length, shortest: real[0]?.shown.slice(0, 300), beyond: mine.length - real.length, zeros: zeros(n) })
   }
-  return { used, blood, rows, skipped, notes, missed, error: undefined }
+  return { used, blood, rows, skipped, notes, stops, missed, error: undefined }
 }
 export const passed = (r: Report): boolean => r.error === undefined && r.rows.every((x) => x.differ === 0 && x.inputs > 0)

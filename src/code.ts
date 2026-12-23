@@ -305,6 +305,8 @@ export abstract class Code extends Types {
     if (k === S.QuestionQuestionToken) {
       const t = this.declared(this.strip(x.left))
       if (!this.optional(t)) {
+        const left = this.strip(x.left)
+        if (ts.isElementAccessExpression(left) && this.kind(this.t(left.expression)) === "Array" && !this.optional(want)) return this.atOr(left, x.right, want)
         // the argument of an inlined function can be there although its parameter may be missing
         if (this.stands.size > 0) return this.value(x.left, want)
         return this.no(x, "`??` on a value that is always there")
@@ -327,10 +329,30 @@ export abstract class Code extends Types {
     if (this.isText(this.t(x.left)) && this.isText(this.t(x.right))) return this.no(x, "string ordering")
     return this.no(x, `operator ${sign}`)
   }
+  /** `xs[i] ?? other`, which TypeScript may take for a value that is always there. */
+  private atOr(x: ts.ElementAccessExpression, other: ts.Expression, want: ts.Type): Expr {
+    const steps: Expr[] = [], number = this.checker.getNumberType()
+    const once = (e: ts.Expression, name: string, t: ts.Type): () => Expr => {
+      if (this.isPlace(e) || ts.isNumericLiteral(this.strip(e))) return () => this.value(e, t)
+      const v = this.param(name, this.type(t, e))
+      steps.push(this.let(e, v, this.value(e, t)))
+      return () => this.use(e, v)
+    }
+    const t = this.t(x.expression), list = once(x.expression, "list", t), at = once(x.argumentExpression, "at", number), zero = ts.isNumericLiteral(this.strip(x.argumentExpression))
+    const below = this.node(x, "Bool", { Binary: { op: "Less", left: at(), right: this.node(x, this.type(number, x), { Length: { of: list() } }) } })
+    const cond = zero ? below : this.node(x, "Bool", { Binary: { op: "And", left: this.node(x, "Bool", { Binary: { op: "GreaterEqual", left: at(), right: this.number(x, 0) } }), right: below } })
+    // nothing is at a fraction
+    const whole = this.node(x, "Bool", { Binary: { op: "And", left: this.node(x, "Bool", { Math: { op: "IsInteger", args: [at()] } }), right: cond } })
+    const yes = this.node(x, this.type(this.args(t)[0]!, x), { Index: { of: list(), at: at() } })
+    return this.block(x, [...steps, this.node(x, this.type(want, x), { If: { cond: zero ? cond : whole, yes, no: this.value(other, want) } })])
+  }
   protected equal(a: ts.Expression, b: ts.Expression, yes: boolean, at: ts.Node): Expr {
     const ta = this.t(a), tb = this.t(b), test = this.test(ts.isBinaryExpression(at) ? at : a)
     if (test && ts.isBinaryExpression(at)) return this.match(at, test, "Bool", () => this.bool(at, true), () => this.bool(at, false))
     const same = (is: (t: ts.Type) => boolean) => is(ta) && is(tb)
+    // `s.at(i) === "("`: what is missing is equal to no text
+    const [open, there] = this.optional(ta) ? [ta, tb] : [tb, ta], some = this.optional(open) ? this.checker.getNonNullableType(open) : undefined
+    if (some && !this.optional(there) && (this.isText(some) && this.isText(there) || this.isBool(some) && this.isBool(there))) return this.node(at, "Bool", { Binary: { op: yes ? "Equal" : "NotEqual", left: this.value(a, open), right: this.value(b, open) } })
     if (!same((t) => this.isNumber(t)) && !same((t) => this.isText(t)) && !same((t) => this.isBool(t))) return this.no(at, "identity of objects")
     const left = this.value(a, ta), right = this.value(b, tb)
     return this.node(at, "Bool", { Binary: { op: yes ? "Equal" : "NotEqual", left, right } })
@@ -803,18 +825,34 @@ export abstract class Code extends Types {
     return ts.forEachChild(n, (c) => this.returns(c) || undefined) ?? false
   }
   private count(s: ts.ForStatement, loop: (b: ts.Statement) => Expr): Expr {
-    const i = s.initializer, c = s.condition, u = s.incrementor, no = (why = "for loop form") => this.no(s, why)
-    if (!i || !ts.isVariableDeclarationList(i) || i.declarations.length !== 1 || !c || !u) return no()
+    const i = s.initializer, c = s.condition, u = s.incrementor
+    if (!i || !ts.isVariableDeclarationList(i) || i.declarations.length !== 1 || !c || !u) return this.whileFor(s, loop)
     const d = i.declarations[0]!, v = d.name
-    if (!ts.isIdentifier(v) || !d.initializer || !this.isNumber(this.t(d.initializer))) return no()
+    if (!ts.isIdentifier(v) || !d.initializer || !this.isNumber(this.t(d.initializer))) return this.whileFor(s, loop)
     const up = (ts.isPostfixUnaryExpression(u) || ts.isPrefixUnaryExpression(u)) && u.operator === S.PlusPlusToken && u.operand.getText() === v.text
     const to = ts.isBinaryExpression(c) && c.left.getText() === v.text && (c.operatorToken.kind === S.LessThanToken || c.operatorToken.kind === S.LessThanEqualsToken) ? c : undefined
-    if (!up || !to || this.writes(s.statement, this.sym(v))) return no()
+    if (!up || !to || this.writes(s.statement, this.sym(v))) return this.whileFor(s, loop)
     // the bound is read once, so it must not change inside the loop
     const bound = this.strip(to.right)
-    if (!ts.isNumericLiteral(bound) && !this.constant(bound) && !this.lasts(bound, s.statement)) return no("for loop with a changing bound")
+    if (!ts.isNumericLiteral(bound) && !this.constant(bound) && !this.lasts(bound, s.statement)) return this.whileFor(s, loop)
     const from = this.num(d.initializer), end = this.num(bound), bind = this.param(v.text, this.type(this.checker.getNumberType(), v))
     return this.scoped(() => { this.forgetIn(s.statement); this.bind(v, bind); return this.node(s, "Unit", { Count: { bind, from, to: end, last: to.operatorToken.kind === S.LessThanEqualsToken, body: loop(s.statement) } }) })
+  }
+  /** Any other `for`: a `while` with its step at the end. */
+  private whileFor(s: ts.ForStatement, loop: (b: ts.Statement) => Expr): Expr {
+    const { initializer: i, condition: c, incrementor: u } = s
+    if (!i || !ts.isVariableDeclarationList(i) || !c || !u) return this.no(s, "for loop without all of its three parts")
+    if (this.continues(s.statement)) return this.no(s, "`continue` in a for loop that doesn't count up to a fixed end")
+    return this.scoped(() => {
+      const first = i.declarations.flatMap((d) => this.declare(d) ?? [])
+      this.forgetIn(s)
+      const cond = this.cond(c), body = loop(s.statement)
+      return this.node(s, "Unit", { Block: { steps: [...first, this.node(s, "Unit", { While: { cond, body: this.block(s, [body, this.effect(u)]) } })] } })
+    })
+  }
+  private continues(n: ts.Node): boolean {
+    if (ts.isContinueStatement(n)) return true
+    return !ts.isFunctionLike(n) && !ts.isIterationStatement(n, false) && (ts.forEachChild(n, (c) => this.continues(c) || undefined) ?? false)
   }
   private writes(n: ts.Node, s: ts.Symbol | undefined): boolean {
     const hit = (e: ts.Expression) => ts.isIdentifier(this.strip(e)) && this.sym(this.strip(e)) === s

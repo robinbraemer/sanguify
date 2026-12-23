@@ -28,7 +28,10 @@ export const decode = (v: unknown): unknown => {
   return Object.fromEntries(Object.entries(o).map(([k, x]) => [k, decode(x)]))
 }
 
-/** `fresh` are the branches that nobody has come by before in the same `round`, or all of them without one. */
+/** What kind of result it is. */
+const outcome = (v: unknown): string => typeof v === "boolean" || v === undefined ? String(v) : Option.isOption(v) ? v._tag : Array.isArray(v) ? `list ${Math.min(v.length, 3)}` : typeof v === "object" && v !== null ? `${(v as { _tag?: string })._tag}` : v === "" ? "empty" : typeof v
+
+/** `fresh` are the branches that nobody has come by before in the same `round` with this kind of result, or all of them without a round. */
 export type Answer = { readonly fresh: ReadonlyArray<number> } & ({ readonly kind: "value" | "error"; readonly value: unknown; readonly args: unknown[] } | { readonly kind: "defect" })
 export interface Question { readonly name: string; readonly round: string | undefined; readonly effect: boolean; readonly args: unknown[] }
 
@@ -37,28 +40,56 @@ if (import.meta.main) {
   Bun.plugin({ name: "original", setup: (b) => { b.onLoad({ filter: /\.[cm]?tsx?$/ }, async (a) => ({ contents: texts[a.path] ?? await Bun.file(a.path).text(), loader: a.path.endsWith("x") ? "tsx" : "ts" })) } })
   // the marks in the text of the original, see branches.ts
   const rounds = new Map<string, Set<number>>()
-  let seen = new Set<number>(), fresh: number[] = []
-  const at = (k: number): void => { if (!seen.has(k)) { seen.add(k); fresh.push(k) } }
-  Object.assign(globalThis, { __at: at, __is: (k: number, v: boolean): boolean => { at(v ? k : k + 1); return v } })
+  let came = new Set<number>()
+  const at = (k: number): void => { came.add(k) }
+  const fresh = (round: string | undefined, kind: string): number[] => {
+    if (round === undefined) return [...came]
+    const key = `${round} ${kind}`, seen = rounds.get(key) ?? new Set(), more = [...came].filter((k) => !seen.has(k))
+    more.forEach((k) => seen.add(k))
+    rounds.set(key, seen)
+    return more
+  }
+  let about: string | undefined, before = ""
+  /** A word that a question said yes to is as good as a branch, if there aren't too many. */
+  const words = new Map<string, number>(), many = new Map<string, number>()
+  const note = (of: string, key: string): void => {
+    const n = many.get(of) ?? 0
+    if (!words.has(key)) { if (n >= 300) return; words.set(key, -1 - words.size); many.set(of, n + 1) }
+    at(words.get(key)!)
+  }
+  const met = (k: number, word: string): void => {
+    if (word.length > 40) return
+    const key = `${k} ${word}`
+    note(`${k}`, key)
+    // `git push` is another case than `git log`
+    note(`${k} pairs`, `${before}, ${key}`)
+    before = key
+  }
+  Object.assign(globalThis, {
+    __at: at,
+    __of: (word: string): string => { about = word; return word },
+    __got: (k: number, v: unknown): unknown => { at(k); if (v !== undefined && about !== undefined) met(k, about); about = undefined; return v },
+    __is: (k: number, v: boolean): boolean => { at(v ? k : k + 1); if (v && about !== undefined) met(k, about); about = undefined; return v },
+    __in: (k: number, table: object, word: string): string => { at(k); if (Object.hasOwn(table, word)) met(k, word); return word }
+  })
   const mods: Array<{ __fns: Record<string, (...a: unknown[]) => unknown>; __layers: Layer.Layer<never>[] }> = []
   for (const f of Object.keys(texts)) mods.push(await import(f))
   const fns = Object.assign({}, ...mods.map((m) => m.__fns)) as Record<string, (...a: unknown[]) => unknown>
   const layer = Layer.mergeAll(...mods.flatMap((m) => m.__layers) as [Layer.Layer<never>])
   process.on("message", (m: Question) => {
-    seen = m.round === undefined ? new Set() : rounds.get(m.round) ?? new Set(); fresh = []
-    if (m.round !== undefined) rounds.set(m.round, seen)
+    came = new Set(); before = ""
     const args = m.args.map(decode)
     const send = (a: Answer) => { process.send!(a) }
-    const done = (kind: "value" | "error", value: unknown) => send({ kind, fresh, value: encode(value), args: args.map(encode) })
+    const done = (kind: "value" | "error", value: unknown) => send({ kind, fresh: fresh(m.round, outcome(value)), value: encode(value), args: args.map(encode) })
     try {
       const raw = fns[m.name]!(...args)
       if (!m.effect) return done("value", raw) // an Option counts as an effect too, so the type decides
       void Effect.runPromiseExit((raw as Effect.Effect<unknown, unknown>).pipe(Effect.provide(layer))).then((exit) => {
         if (Exit.isSuccess(exit)) return done("value", exit.value)
         const f = Cause.findErrorOption(exit.cause)
-        return Option.isSome(f) ? done("error", f.value) : send({ kind: "defect", fresh })
+        return Option.isSome(f) ? done("error", f.value) : send({ kind: "defect", fresh: [] })
       })
-    } catch { send({ kind: "defect", fresh }) }
+    } catch { send({ kind: "defect", fresh: [] }) }
   })
   process.send!("ready")
 }

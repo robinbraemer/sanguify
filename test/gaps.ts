@@ -67,5 +67,25 @@ Effect.runPromise(Console.log(\`\${half(3)}\`))
 const last = run(program, path.join(out, "program"), "--no-check"), code = fs.readFileSync(path.join(out, "program", "main.blood"), "utf8")
 expect("what only the open function uses", code.includes("fn twice(n: i64) -> i64") && last.text.includes("1 function is left"), last.text + code)
 
+// one wrong word among many is noticed, although no random text has it
+const words = path.join(home, "out", "gaps", "words.ts")
+fs.writeFileSync(words, `export const safe = (command: string): boolean => {
+  const [first, ...rest] = command.split(" ")
+  if (first === "git") return rest[0] === "status" || rest[0] === "log" || rest[0] === "diff" && rest.every((r) => r !== "--output")
+  return first === "ls" || first === "pwd"
+}
+`)
+const table = path.join(out, "words"), guard = (word: string): string => `fn safe(command: str) -> bool {
+    let rest = [r.clone() for r in std.text.split(command, " ")]
+    if rest[0] == "git" { return rest.len() > 1 && (rest[1] == "status" || rest[1] == "log" || rest[1] == "diff" && !rest.any({ r => r == "${word}" })) }
+    rest[0] == "ls" || rest[0] == "pwd"
+}`
+run(words, table)
+for (const [word, right] of [["--output", true], ["--outpux", false]] as const) {
+  fs.writeFileSync(path.join(table, "gaps.blood"), `namespace words\n\n${guard(word)}\n`)
+  const r = run(words, table)
+  expect(`the word ${word}`, r.ok === right && r.text.includes(right ? "all identical" : "safe("), r.text)
+}
+
 console.log(`gaps: ${all - bad} of ${all} as expected`)
 process.exitCode = bad ? 1 : 0

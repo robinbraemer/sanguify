@@ -801,7 +801,8 @@ export class Reader extends Code {
       else if (ts.isFunctionDeclaration(d) || init && (isLambda(init) || this.effectFn(init))) guard(id, () => this.need(d, d))
     }
     // whoever writes a function gets what its original uses
-    for (const n of this.left.keys()) for (const d of this.reached(undefined, [this.nodes.get(n)!])) if (this.isFunctionOf(d)) {
+    const others = [...this.functions].flatMap(([d, f]) => f instanceof Unsupported && !this.shared(d.getSourceFile()) ? [d] : [])
+    for (const n of [...[...this.left.keys()].map((n) => this.nodes.get(n)!), ...leaves ? others : []]) for (const d of this.reached(undefined, [n])) if (this.isFunctionOf(d)) {
       // a value that can't be converted only matters to this function
       if (ts.isVariableDeclaration(d) && !isLambda(this.strip(d.initializer!)) && !this.effectFn(d.initializer)) try { this.need(d, d) } catch (e) { if (!(e instanceof Unsupported)) throw e }
       else guard(d.name!.getText(), () => this.need(d, d))

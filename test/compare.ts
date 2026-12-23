@@ -7,7 +7,7 @@ const opt = (n: string, d: number) => { const i = argv.indexOf(n); return i < 0 
 const cases = opt("--cases", 300), seed = opt("--seed", 1)
 const r = await compare(path.resolve(argv.find((a) => !a.startsWith("--"))!), path.join(import.meta.dir, "..", "out"), { cases, seed, native: argv.includes("--native") })
 if (r.error) console.log(r.error)
-for (const n of r.notes) console.log(`  ${n}`)
+for (const n of [...r.notes, ...r.stops]) console.log(`  ${n}`)
 for (const x of r.rows) {
   const extra = [x.beyond ? ` (${x.beyond} differ beyond 2^53)` : "", x.zeros ? ` (${x.zeros} give 0 for -0)` : ""].join("")
   console.log(x.inputs === 0 ? `UNTESTED  ${x.name}: no input was usable` : `${x.differ ? "DIFFERENT" : "same     "} ${x.name}: ${x.inputs} inputs${x.differ ? `, ${x.differ} differ, shortest: ${x.shortest}` : ""}${extra}`)

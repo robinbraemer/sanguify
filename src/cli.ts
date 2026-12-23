@@ -36,13 +36,15 @@ const time = (ms: number): string => ms < 995 ? `${Math.round(ms)} ms` : `${(ms 
 const many = (n: number): string => `${n} ${n === 1 ? "function" : "functions"}`
 const row = (name: string, r: Run, needs: string): string => `  ${name.padEnd(8)}${time(r.ms).padStart(8)}${`${Math.round(r.mb)} MB`.padStart(9)}   ${needs}`
 
-const list = (refused: ReadonlyArray<Refusal>, before = ""): string => [...refused].sort((a, b) => a.line - b.line).map((r) => `${before}${r.file}:${r.line}: ${r.why}`).join("\n")
+const list = (refused: ReadonlyArray<Refusal>, before = "", named = false): string => [...refused].sort((a, b) => a.line - b.line).map((r) => `${before}${named && r.within ? `${snake(r.within)}  ` : ""}${r.file}:${r.line}: ${r.why}`).join("\n")
+/** The first lines, and how many are left. */
+const few = (lines: ReadonlyArray<string>, before = "  "): string => [...lines.slice(0, 20).map((l) => before + l), ...(lines.length > 20 ? [`${before}and ${lines.length - 20} more`] : [])].join("\n")
 
 /** What the inputs didn't come by, so that nobody takes it for checked. */
 const unseen = (r: Report): string => {
-  const n = r.missed.length, shown = r.missed.slice(0, 20)
+  const n = r.missed.length
   if (n === 0) return ""
-  return `\n\n  No input came by ${n === 1 ? "this place" : `these ${n} places`}, so nothing is known about ${n === 1 ? "it" : "them"}:\n\n${shown.map((p) => `    ${path.relative(process.cwd(), p.file)}:${p.line}  ${p.within}: ${p.text}${p.outcome === undefined ? "" : ` is never ${p.outcome}`}`).join("\n")}${n > shown.length ? `\n    and ${n - shown.length} more` : ""}`
+  return `\n\n  No input came by ${n === 1 ? "this place" : `these ${n} places`}, so nothing is known about ${n === 1 ? "it" : "them"}:\n\n${few(r.missed.map((p) => `${path.relative(process.cwd(), p.file)}:${p.line}  ${p.within}: ${p.text}${p.outcome === undefined ? "" : ` is never ${p.outcome}`}`), "    ")}`
 }
 
 const checks = (r: Report): { ok: boolean; text: string } => {
@@ -94,10 +96,10 @@ const main = Effect.gen(function* () {
   const rest = [
     ...(gaps.length > 0 ? [left(gaps, own)] : []),
     ...(foreign.length > 0 ? [`
-  These have types without a counterpart in Blood. Whoever needs them writes them from scratch, and what
-  takes or returns such a type can't be compared:
+  These have types without a counterpart in Blood, and what takes or returns such a type can't be compared.
+  Write a function with the name in front into gaps.blood, with types of your choice, and it counts as done:
 
-${list(foreign, "    ")}`] : [])
+${list(foreign, "    ", true)}`] : [])
   ].join("\n") + advice([...gaps, ...foreign])
   if (args.includes("--no-check")) return rest ? console.log(rest) : undefined
 
@@ -112,7 +114,8 @@ ${list(foreign, "    ")}`] : [])
   if (build.code !== 0) return yield* new Refused({ text: `  Blood refuses the result${by > 0 ? "" : ", please report this"}:\n${build.text.slice(0, 1500)}` })
   const c = checks(report)
   if (c.text) console.log(c.text)
-  for (const [n, why] of report.skipped.filter(([n]) => !refused.some((r) => r.within === n))) console.log(`  not checked on its own: ${n}, ${why}`)
+  const compared = new Set([...report.rows.map((x) => x.name), ...refused.map((r) => r.within)]), alone = new Map(report.skipped.filter(([n]) => !compared.has(n)).reverse())
+  if (alone.size + report.stops.length > 0) console.log(`\n${few([...[...alone].reverse().map(([n, why]) => `not checked on its own: ${n}, ${why}`), ...report.stops])}`)
 
   if (waiting.size > gaps.length) console.log(`  ${many([...waiting].filter((n) => !open.has(n) && n !== "main").length)} can be compared when what they use is written`)
   if (rest) console.log(rest)

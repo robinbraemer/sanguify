@@ -15,7 +15,9 @@ export const options: ts.CompilerOptions = {
 }
 
 /** A package name from the name of a file or folder. */
-export const packageName = (s: string): string => s.replace(/[^A-Za-z0-9]/g, "_").replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase()
+export const packageName = (s: string): string => s.replace(/[^A-Za-z0-9]/g, "_").replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase().replace(/^\w+$/, (n) => KEYWORDS.has(n) ? `${n}_` : n)
+/** What Blood keeps for itself. The core has the same list. */
+const KEYWORDS = new Set(/RESERVED: str = "([^"]*)"/.exec(fs.readFileSync(path.join(import.meta.dir, "..", "core", "tree.blood"), "utf8"))![1]!.trim().split(" "))
 
 /** Does the package have a program, or only functions for others? */
 export const runs = (c: Converted): boolean => c.functions.some((f) => f.name === "main")

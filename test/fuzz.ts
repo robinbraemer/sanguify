@@ -16,6 +16,7 @@ const num = (d: number): string => {
   return pick([
     () => `${l()} + ${l()}`, () => `${l()} - ${l()}`, () => `${l()} - (${l()} - ${l()})`, () => `(${l()} + ${l()}) - ${l()}`,
     () => `${small(l())} * (${small(l())})`, () => `(${l()}) / (${l()})`, () => `(${l()}) / 4`, () => small(l()), () => `-(${l()})`,
+    () => `(xs[${pick(["a % 5", "a / 2", "xs.length - 1", l()])}] ?? ${l()})`,
     () => `Math.max(${l()}, ${l()})`, () => `Math.min(${l()}, ${l()})`, () => `Math.abs(${l()})`,
     () => `Math.${pick(["floor", "ceil", "trunc", "round"])}(${small(l())})`, () => `(${bool(d - 1)} ? ${l()} : ${l()})`,
     () => `xs.reduce((s, v) => s + v % 10, ${l()})`, () => `xs.filter((v) => v ${pick([">", "<=", "!=="])} ${rnd(9)}).length`,
@@ -49,7 +50,7 @@ const fn = (i: number): string => {
   asked = long
   const e = kind === "number" ? num(d) : kind === "boolean" ? bool(d) : text(d)
   return long
-    ? `const f${i} = (${PARAMS}): ${kind} => {\n  let acc = ${rnd(5)}\n  for (const v of xs) {\n    if (v % 3 === 0) continue\n    acc += v % 5${rnd(2) ? " / 2" : ""}\n    if (acc > ${20 + rnd(50)}) break\n  }\n  const o = Arr.get(xs, a % 5), h = Arr.last(xs)
+    ? `const f${i} = (${PARAMS}): ${kind} => {\n  let acc = ${rnd(5)}\n  ${rnd(2) ? "for (const v of xs) {\n    if (v % 3 === 0) continue" : `for (let i = ${pick(["xs.length - 1; i >= 0; i--", "0; i < xs.length; i += 2", "0, n = 9; i < xs.length && n > 0; i++"])}) {\n    const v = xs[i]!`}\n    acc += v % 5${rnd(2) ? " / 2" : ""}\n    if (acc > ${20 + rnd(50)}) break\n  }\n  const o = Arr.get(xs, a % 5), h = Arr.last(xs)
   const ${parts ? `{ r, at: [, z] } = { r: ${e}, at: [${num(1)}, ${num(1)}] as const }\n  acc += z > 1 ? 1 : 0` : `r = ${e}`}\n  return ${kind === "number" ? "acc - r" : kind === "boolean" ? "acc > 5 !== r" : "`${acc} ${r}`"}\n}`
     : `const f${i} = (${PARAMS}): ${kind} => ${e}`
 }
@@ -62,7 +63,7 @@ const either = <A>(yes: boolean, a: A, b: A): A => yes ? a : b
 const apply = <A, B>(a: A, f: (a: A) => B): B => f(a)
 ${Array.from({ length: count }, (_, i) => i % 2 ? fn(i) : `${fn(i)}\n${call(i)}`).join("\n")}\n`)
 const r = Bun.spawnSync(["bun", path.join(import.meta.dir, "compare.ts"), "--cases", "40", "--seed", String(seed), out])
-const lines = (r.stdout.toString() + r.stderr.toString()).trim().split("\n").filter((l) => !/^same +call\d+:|^skipped +(either|apply): .*generic function$|inputs skipped/.test(l.trim()))
+const lines = (r.stdout.toString() + r.stderr.toString()).trim().split("\n").filter((l) => !/^same +call\d+:|^skipped +(either|apply): .*generic function$|inputs skipped|^not reached/.test(l.trim()))
 const same = lines.filter((l) => l.startsWith("same")).length
 console.log(`seed ${seed}: ${same} of ${count} functions same`)
 for (const l of lines) if (!l.startsWith("same")) console.log(`  ${l.slice(0, 420)}`)
