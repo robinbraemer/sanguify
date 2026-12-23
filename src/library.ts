@@ -52,14 +52,28 @@ export const declared = (src: ts.SourceFile, key: string): ts.VariableDeclaratio
   return undefined
 }
 
+/** Effect comes with its source, which says what its functions do. */
+const readable = (r: ts.ResolvedModuleWithFailedLookupLocations): ts.ResolvedModuleWithFailedLookupLocations => {
+  const f = r.resolvedModule?.resolvedFileName.replace(/(\/node_modules\/effect)\/dist\/(.*)\.d\.ts$/, "$1/src/$2.ts")
+  return f && f !== r.resolvedModule!.resolvedFileName && fs.existsSync(f) ? { ...r, resolvedModule: { ...r.resolvedModule!, resolvedFileName: f, extension: ts.Extension.Ts } } : r
+}
+
+/** Files that stay the same, however many programs are read. */
+const kept = new Map<string, ts.SourceFile>()
 /** Finds the modules an entry imports: Effect as the program has it, whatever version transfuse uses itself. */
 export const hostFor = (file: string, options: ts.CompilerOptions, inside: ReadonlySet<string>): ts.CompilerHost => {
-  const host = ts.createCompilerHost(options)
+  const host = ts.createCompilerHost(options), open = host.getSourceFile
+  host.getSourceFile = (f, ...rest) => {
+    if (!f.includes("/node_modules/")) return open(f, ...rest)
+    const s = kept.get(f) ?? open(f, ...rest)
+    if (s) kept.set(f, s)
+    return s
+  }
   host.resolveModuleNameLiterals = (names, from) => names.map((n) => {
     if (n.text === "transfuse") return { resolvedModule: { resolvedFileName: BLOOD, extension: ts.Extension.Ts, isExternalLibraryImport: false } }
     const as = (f: string) => ts.resolveModuleName(n.text, f, options, host)
     const theirs = inside.has(from) && !n.text.startsWith(".") ? as(file) : undefined
-    return theirs?.resolvedModule ? theirs : as(from)
+    return readable(theirs?.resolvedModule ? theirs : as(from))
   })
   return host
 }

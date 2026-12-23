@@ -140,7 +140,7 @@ class Inputs {
   targets(byHand: ReadonlySet<string>): Target[] {
     return this.r.converted.functions.flatMap((signature): Target[] => {
       const name = signature.name, d = this.r.reader.nodes.get(name)!, top = d && (ts.isFunctionDeclaration(d) ? d.parent : d.parent.parent.parent)
-      if (!top || !ts.isSourceFile(top)) return [] // generic, or a function inside another one
+      if (!top || !ts.isSourceFile(top) || !this.r.files.includes(top)) return [] // generic, from a package, or a function inside another one
       const t = this.types.checker.getTypeAtLocation(d.name!), s = t.getCallSignatures()[0]
       if (s?.typeParameters || !s && this.types.kind(t) !== "Effect" && !byHand.has(signature.blood)) return [] // a plain value
       const r = s?.getReturnType() ?? t, effect = this.types.kind(r) === "Effect", [A, E] = effect ? this.types.effectArgs(r, d) : [r, undefined]
@@ -205,6 +205,9 @@ export interface Row { readonly name: string; readonly takes: number; /** Does i
 /** `used` names the entries of the library that took part, `blood` is what was compared. */
 export interface Report { readonly used: ReadonlySet<string>; readonly blood: string; readonly rows: ReadonlyArray<Row>; readonly skipped: ReadonlyArray<readonly [string, string]>; readonly notes: ReadonlyArray<string>; readonly error: string | undefined }
 
+/** How many groups of checks go into one program. */
+const PART = 400
+
 /** Compares every function of `file`; the generated test package goes to `dir`. */
 export const compare = async (file: string, dir: string, { cases = 300, seed = 1, native = false, floats = false, library = undefined as string | undefined, gaps = undefined as { readonly file: string; readonly name: string } | undefined } = {}): Promise<Report> => {
   const notes: string[] = [], rows: Row[] = []
@@ -221,7 +224,6 @@ export const compare = async (file: string, dir: string, { cases = 300, seed = 1
   fs.writeFileSync(path.join(out, "original.json"), JSON.stringify(texts))
   const ts_ = new Original(path.join(out, "original.json"))
   const chunks: string[] = [], tested = new Map<string, Case[]>()
-  if (gaps) fs.copyFileSync(gaps.file, path.join(out, "gaps.blood"))
   for (const t of found) {
     if (r.waiting.has(t.name)) continue
     if (t.signature.prints) { skipped.push([t.name, "prints instead of returning"]); continue }
@@ -283,7 +285,7 @@ export const compare = async (file: string, dir: string, { cases = 300, seed = 1
     } catch (e) { if (!(e instanceof NoLayer)) throw e; skipped.push([t.name, e.message]) }
   }
   ts_.close()
-  const support = `fn report__(name: str, i: i64, ok: bool) needs { std.sys.Stdio } { if !ok { std.sys.Stdio.write_out("! $name $i\\n") ?? () } }
+  const support = (from: number, to: number) => `fn report__(name: str, i: i64, ok: bool) needs { std.sys.Stdio } { if !ok { std.sys.Stdio.write_out("! $name $i\\n") ?? () } }
 /// Bit for bit, NaN equals itself. A result that differs only as -0 and 0 is counted on its own.
 fn same__(a: f64, b: f64, id: str) -> bool needs { std.sys.Stdio } {
     if a == 0.0 && b == 0.0 && a.to_bits() != b.to_bits() {
@@ -295,17 +297,26 @@ fn same__(a: f64, b: f64, id: str) -> bool needs { std.sys.Stdio } {
 pub fn main() needs { std.sys.Stdio, std.sys.Env } {
     let from = std.num.parse_u64(std.os.args().get_cloned(0) ?? "0") ?? 0
     provide { std.tasks.PoolTasks } {
-${chunks.map((_, i) => `        if from <= ${i} { std.sys.Stdio.write_out("# ${i}\\n") ?? ()
+${chunks.slice(from, to).map((_, n) => from + n).map((i) => `        if from <= ${i} { std.sys.Stdio.write_out("# ${i}\\n") ?? ()
             run__${i}() }`).join("\n")}
     }
 }`
-  writePackage(out, name, [r.converted.text.replace(/(@derive\([^)]*Eq)\)/g, "$1, Show)"), ...chunks, support].join("\n\n") + "\n", true, r.converted.exact, r.library)
-  const build = Bun.spawnSync(["blood", "build", "-o", "app"], { cwd: out })
-  if (build.exitCode !== 0) return { used, blood, rows, skipped, notes, error: `Blood refuses the converted program:\n${(build.stdout.toString() + build.stderr.toString()).slice(0, 1500)}` }
+  // Blood can't build a package with much more than a thousand functions, so many checks are several programs
+  const parts = Array.from({ length: Math.max(1, Math.ceil(chunks.length / PART)) }, (_, i) => ({ from: i * PART, to: Math.min(chunks.length, (i + 1) * PART), dir: i === 0 ? out : `${out}_${i + 1}` }))
+  const builds = await Promise.all(parts.map(async ({ from, to, dir }) => {
+    fs.mkdirSync(dir, { recursive: true })
+    if (gaps) fs.copyFileSync(gaps.file, path.join(dir, "gaps.blood"))
+    writePackage(dir, name, [r.converted.text.replace(/(@derive\([^)]*Eq)\)/g, "$1, Show)"), ...chunks.slice(from, to), support(from, to)].join("\n\n") + "\n", true, r.converted.exact, r.library)
+    const build = Bun.spawn(["blood", "build", "-o", "app"], { cwd: dir, stdout: "pipe", stderr: "pipe" })
+    const said = await new Response(build.stdout).text() + await new Response(build.stderr).text()
+    return await build.exited === 0 ? undefined : said
+  }))
+  const refused = builds.find((b) => b !== undefined)
+  if (refused !== undefined) return { used, blood, rows, skipped, notes, error: `Blood refuses the converted program:\n${refused.slice(0, 1500)}` }
   const by = new Map(found.map((t) => [t.blood, t.name])), bad: Array<{ name: string; i: number }> = [], ran = new Map<string, Set<number>>(), halves = new Map<string, number>(), lines: string[] = []
   // a crash ends the process, so the rest starts again behind the group that crashed
-  for (let from = 0; from < chunks.length;) {
-    const run = Bun.spawnSync(["./app", String(from)], { cwd: out }), part = run.stdout.toString().trim().split("\n")
+  for (const p of parts) for (let from = p.from; from < p.to;) {
+    const run = Bun.spawnSync(["./app", String(from)], { cwd: p.dir }), part = run.stdout.toString().trim().split("\n")
     lines.push(...part)
     if (run.exitCode === 0) break
     const last = part.findLast((l) => l.startsWith("@ "))?.split(" "), at = Number(part.findLast((l) => l.startsWith("# "))?.slice(2) ?? NaN)

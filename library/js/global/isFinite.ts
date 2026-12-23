@@ -1,6 +1,4 @@
-import { blood } from "transfuse"
-
-export const isFinite_ = (n: number): boolean => blood(".is_finite(f64) -> bool", n)
+export const isFinite_ = (n: number): boolean => Number.isFinite(n)
 
 export const whole = (n: number): boolean => isFinite(n)
 export const ratio = (a: number, b: number): boolean => isFinite(a / b)

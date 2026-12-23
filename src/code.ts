@@ -20,12 +20,15 @@ const OPS: { readonly [k: number]: Op } = {
 }
 const MATH: Record<string, MathOp> = {
   "js.Math.floor": "Floor", "js.Math.ceil": "Ceil", "js.Math.trunc": "Trunc", "js.Math.round": "Round", "js.Math.sqrt": "Sqrt", "js.Math.abs": "Abs",
-  "js.Math.max": "Max", "js.Math.min": "Min", "js.Number.isInteger": "IsInteger"
+  "js.Math.max": "Max", "js.Math.min": "Min", "js.Number.isInteger": "IsInteger", "js.Number.isFinite": "IsFinite"
 }
 /** A type without its number slots, to compare two. */
 const plain = (t: Type): string => JSON.stringify(t, (k, v) => k === "slot" ? 0 : v)
 /** The declared type of an option that is there, for the arms of a match. */
 const inner = (t: Type): Type => typeof t === "object" && "Option" in t ? t.Option.of : "Unit"
+
+/** The declaration a name in a pattern belongs to. */
+const root = (d: ts.Declaration | undefined): ts.Declaration | undefined => d && ts.isBindingElement(d) ? root(d.parent.parent) : d
 
 export abstract class Code extends Types {
   /** What a variable stands for. */
@@ -54,7 +57,11 @@ export abstract class Code extends Types {
   // ---------------------------------------------------------------- building
 
   protected node(at: ts.Node, ty: Type, kind: Kind): Expr { return { id: this.next(), line: this.line(at), ty, kind } }
-  protected param(name: string, ty: Type): Param { return { id: this.next(), name, ty } }
+  /** `self` and `as` are no names in Blood. */
+  protected param(name: string, ty: Type): Param {
+    const list = typeof ty === "object" && "List" in ty, option = typeof ty === "object" && "Option" in ty
+    return { id: this.next(), name: name !== "self" && name !== "as" ? name : list ? "items" : option ? "option" : "value", ty }
+  }
   protected use(at: ts.Node, p: Param): Expr { return this.node(at, p.ty, { Var: { id: p.id } }) }
   protected block(at: ts.Node, steps: ReadonlyArray<Expr>): Expr {
     if (steps.length === 1 && !(typeof steps[0]!.kind === "object" && "Let" in steps[0]!.kind)) return steps[0]!
@@ -106,6 +113,7 @@ export abstract class Code extends Types {
 
   // ---------------------------------------------------------------- values
 
+  private isRegex(e: ts.Expression): boolean { return this.t(e).symbol?.name === "RegExp" }
   isEffect(e: ts.Node): boolean { return this.kind(this.t(e)) === "Effect" }
   protected isPlace(e: ts.Expression): boolean { const x = this.strip(e); return ts.isIdentifier(x) || ts.isPropertyAccessExpression(x) || ts.isElementAccessExpression(x) }
   protected context(e: ts.Expression): ts.Type {
@@ -133,7 +141,8 @@ export abstract class Code extends Types {
   }
   private cast(e: ts.Expression): void {
     if (ts.isParenthesizedExpression(e)) return this.cast(e.expression)
-    if (ts.isAsExpression(e) && !this.checker.isTypeAssignableTo(this.checker.getTypeAtLocation(e.expression), this.checker.getTypeAtLocation(e))) return this.no(e, "type assertion that the checker can't confirm")
+    // what Effect asserts about its own types still has to fit in the end
+    if (ts.isAsExpression(e) && !this.shared(e.getSourceFile()) && !this.checker.isTypeAssignableTo(this.checker.getTypeAtLocation(e.expression), this.checker.getTypeAtLocation(e))) return this.no(e, "type assertion that the checker can't confirm")
     if (ts.isNonNullExpression(e) && this.optional(this.t(e.expression)) && !this.known.has(this.placed(e))) return this.no(e, "`!` on a value that may be missing")
   }
   /** Two types with the same fields are one in TypeScript, but not in Blood. */
@@ -161,6 +170,7 @@ export abstract class Code extends Types {
     if (x.kind === S.TrueKeyword || x.kind === S.FalseKeyword) return this.bool(x, x.kind === S.TrueKeyword)
     if (this.lib(x) === "undefined") return this.unit(x)
     if (x.kind === S.NullKeyword) return this.no(x, "null")
+    if (this.isRegex(x)) return this.no(x, "regular expression")
     if (ts.isIdentifier(x)) return this.name(x)
     if (ts.isYieldExpression(x) && x.expression) return this.run(x.expression)
     if (ts.isConditionalExpression(x)) {
@@ -184,6 +194,8 @@ export abstract class Code extends Types {
   /** What a comparison with a written argument gives: `separator === ""` in `s.split(" ")`. */
   private certain(e: ts.Expression): boolean | undefined {
     const x = this.strip(e)
+    // whatever has the type of a list is one
+    if (this.libCall(x) === "js.Array.isArray" && this.kind(this.t((x as ts.CallExpression).arguments[0]!)) === "Array") return true
     if (this.stands.size === 0 && this.bound.size === 0 || !ts.isBinaryExpression(x) || ![S.EqualsEqualsEqualsToken, S.ExclamationEqualsEqualsToken].includes(x.operatorToken.kind)) return undefined
     const a = this.strip(x.left), b = this.strip(x.right), same = x.operatorToken.kind === S.EqualsEqualsEqualsToken
     const nothing = this.nothing(b), t = this.t(a)
@@ -211,10 +223,10 @@ export abstract class Code extends Types {
     const s = this.meant(x), v = s && this.vars.get(s), d = s?.valueDeclaration
     if (v) {
       const e = v()
-      if (typeof e.ty === "object" && "Option" in e.ty && this.kind(this.t(x)) !== "Option" && !this.optional(this.t(x))) return this.no(x, `${x.getText()} without a check right before it`)
+      if (typeof e.ty === "object" && "Option" in e.ty && this.kind(this.t(x)) !== "Option" && !this.optional(this.t(x)) && !(this.t(x).flags & F.TypeParameter)) return this.no(x, `${x.getText()} without a check right before it`)
       return e
     }
-    if (d && ts.isVariableDeclaration(d) && ts.isVariableDeclarationList(d.parent) && ts.isSourceFile(d.parent.parent.parent) && this.inFiles(d)) {
+    if (d && ts.isVariableDeclaration(d) && ts.isVariableDeclarationList(d.parent) && ts.isSourceFile(d.parent.parent.parent) && this.isReadable(d)) {
       if (!(d.parent.flags & ts.NodeFlags.Const)) return this.no(x, "mutable global")
       const name = this.need(d, x)
       return this.node(x, this.type(this.checker.getTypeOfSymbol(s!), x), { Call: { name, args: [] } })
@@ -300,6 +312,11 @@ export abstract class Code extends Types {
       const of = this.value(x.left, t), other = this.value(x.right, want)
       return this.node(x, this.optional(want) ? this.no(x, "`??` that may give nothing") : this.type(want, x), { Default: { of, other } })
     }
+    if (k === S.EqualsEqualsToken || k === S.ExclamationEqualsToken) {
+      const test = this.test(x)
+      if (test) return this.match(x, test, "Bool", () => this.bool(x, true), () => this.bool(x, false))
+      return this.nothing(this.strip(x.right)) && this.isPlace(x.left) ? this.bool(x, k !== S.EqualsEqualsToken) : this.no(x, `operator ${sign}`)
+    }
     if (k === S.EqualsEqualsEqualsToken || k === S.ExclamationEqualsEqualsToken) return this.equal(x.left, x.right, k === S.EqualsEqualsEqualsToken, x)
     const op = OPS[k], order = op === "Less" || op === "LessEqual" || op === "Greater" || op === "GreaterEqual"
     if (this.isNumber(this.t(x.left)) && this.isNumber(this.t(x.right)) && op) {
@@ -326,9 +343,13 @@ export abstract class Code extends Types {
     if (ts.isPrefixUnaryExpression(x) && x.operator === S.ExclamationToken) { const r = this.test(x.operand); return r && { ...r, yes: !r.yes } }
     const l = this.libCall(x)
     if (l === "Option.isSome" || l === "Option.isNone") return { of: (x as ts.CallExpression).arguments[0]!, yes: l === "Option.isSome" }
-    if (!ts.isBinaryExpression(x) || (x.operatorToken.kind !== S.EqualsEqualsEqualsToken && x.operatorToken.kind !== S.ExclamationEqualsEqualsToken)) return undefined
-    const same = x.operatorToken.kind === S.EqualsEqualsEqualsToken, left = this.strip(x.left), right = this.strip(x.right)
+    if (!ts.isBinaryExpression(x)) return undefined
+    const k = x.operatorToken.kind, loose = k === S.EqualsEqualsToken || k === S.ExclamationEqualsToken, same = k === S.EqualsEqualsEqualsToken || k === S.EqualsEqualsToken
+    if (!loose && !same && k !== S.ExclamationEqualsEqualsToken) return undefined
+    const left = this.strip(x.left), right = this.strip(x.right)
     if (this.missing(right, this.t(left))) return { of: left, yes: !same }
+    // `x == null` asks for both ways to be missing
+    if (loose) return this.nothing(right) && this.optional(this.t(left)) ? { of: left, yes: !same } : undefined
     if (ts.isPropertyAccessExpression(left) && left.name.text === "_tag" && ts.isStringLiteral(right) && this.isTagged(this.t(left.expression))) return { of: left.expression, yes: same, tag: right.text }
     return undefined
   }
@@ -358,7 +379,7 @@ export abstract class Code extends Types {
     let pattern: Pattern, learn: () => void
     if (test.tag !== undefined) ({ pattern, learn } = this.caseOf(x, test.tag, at))
     else {
-      const bind = this.param(ts.isIdentifier(x) ? `${x.text}Value` : ts.isPropertyAccessExpression(x) ? x.name.text : "some", inner(on.ty))
+      const bind = this.param(ts.isIdentifier(x) && x.text !== "self" ? `${x.text}Value` : ts.isPropertyAccessExpression(x) ? x.name.text : "some", inner(on.ty))
       pattern = { Some: { bind } }
       learn = () => { if (this.isPlace(x)) this.known.set(this.kind(this.t(x)) === "Option" ? `${this.placed(x)}.value` : this.placed(x), () => this.use(x, bind)) }
     }
@@ -490,18 +511,65 @@ export abstract class Code extends Types {
     const x = this.strip(f)
     if (!isLambda(x)) {
       const d = ts.isIdentifier(x) ? this.sym(x)?.valueDeclaration : undefined
-      if (!d || !this.inFiles(d)) return this.no(f, "function passed by name")
-      return this.named(d, x, args)
+      if (!d || !this.isReadable(d)) return this.no(f, "function passed by name")
+      const g = this.shared(d.getSourceFile()) ? this.lambdaOf(d) : undefined
+      return g && isLambda(g) ? this.inline(g, args, body) : this.named(d, x, args)
     }
     if (x.asteriskToken || x.modifiers?.some((m) => m.kind === S.AsyncKeyword)) return this.no(x, "async or generator function")
     return this.nested(() => {
+      const steps: Expr[] = []
       x.parameters.forEach((p, i) => {
-        if (!ts.isIdentifier(p.name) || p.dotDotDotToken || p.initializer) return this.no(p, "destructured parameter")
+        if (p.dotDotDotToken || p.initializer) return this.no(p, "parameter form")
         const a = args[i] ?? this.no(p, "extra parameter"), s = this.sym(p.name)
-        if (typeof a === "function") { if (s) this.vars.set(s, a) } else this.bind(p.name, a)
+        if (!ts.isIdentifier(p.name)) steps.push(...this.parts(p.name, typeof a === "function" ? a : () => this.use(p, a), this.t(p)))
+        else if (typeof a === "function") { if (s) this.vars.set(s, a) } else this.bind(p.name, a)
       })
-      return ts.isBlock(x.body) ? this.statements(x.body, x.body.statements, body) : body(x.body)
+      const e = ts.isBlock(x.body) ? this.statements(x.body, x.body.statements, body) : body(x.body)
+      return steps.length > 0 ? this.block(x, [...steps, e]) : e
     })
+  }
+  /** Gives the names in `{ a, b: [c] }` to the parts of a value that can be read any number of times. */
+  protected parts(names: ts.BindingPattern, of: () => Expr, t: ts.Type): ReadonlyArray<Expr> {
+    if (t.isUnion()) return this.no(names, `destructuring of ${this.show(t)}`)
+    return names.elements.flatMap((e, i): ReadonlyArray<Expr> => {
+      if (ts.isOmittedExpression(e)) return []
+      if (e.dotDotDotToken) return this.no(e, "rest of a destructured value")
+      let type: ts.Type, make: () => Expr
+      if (ts.isObjectBindingPattern(names)) {
+        const key = this.key(e.propertyName) ?? this.key(e.name as ts.Identifier), f = this.kind(t) === "" && !this.isTuple(t) ? this.fields(t).find((q) => q.name === key) : undefined
+        if (!f) return this.no(e, `destructuring of .${key}`)
+        type = this.checker.getTypeOfSymbol(f)
+        make = () => this.node(e, this.type(type, e), { Field: { of: of(), name: f.name } })
+      } else {
+        const tuple = this.isTuple(t)
+        type = this.args(t)[tuple ? i : 0] ?? this.no(e, "destructuring")
+        if (!tuple && this.kind(t) !== "Array") return this.no(e, "destructuring")
+        make = () => this.node(e, this.type(type, e), tuple ? { Part: { of: of(), at: i } } : { Index: { of: of(), at: this.number(e, i) } })
+      }
+      if (e.initializer && this.optional(type)) {
+        // a default stands for undefined, not for null
+        if (type.isUnion() && type.types.some((x) => x.flags & F.Null)) return this.no(e, "default for a value that may be null")
+        const some = this.checker.getNonNullableType(type), read = make, other = e.initializer
+        type = some
+        make = () => this.node(e, this.type(some, e), { Default: { of: read(), other: this.value(other, some) } })
+      }
+      if (ts.isIdentifier(e.name)) {
+        const v = this.param(e.name.text, this.type(type, e)), step = this.let(e, v, make())
+        this.bind(e.name, v)
+        return [step]
+      }
+      if (!e.initializer) return this.parts(e.name, make, type)
+      const v = this.param("part", this.type(type, e))
+      return [this.let(e, v, make()), ...this.parts(e.name, () => this.use(e, v), type)]
+    })
+  }
+  /** The function behind a declaration. `dual` only sorts the arguments, whether the function comes first or last. */
+  protected lambdaOf(d: ts.Node): Lambda | ts.FunctionDeclaration | undefined {
+    if (ts.isFunctionDeclaration(d)) return d.body ? d : undefined
+    const x = ts.isVariableDeclaration(d) && d.initializer ? this.strip(d.initializer) : undefined
+    if (!x || isLambda(x)) return x
+    const f = ts.isCallExpression(x) && this.lib(x.expression) === "Function.dual" && x.arguments[1] ? this.strip(x.arguments[1]) : undefined
+    return f && isLambda(f) ? f : undefined
   }
   /** A function of the program that is handed on by its name. */
   protected named(d: ts.Node, x: ts.Expression, args: ReadonlyArray<Param | (() => Expr)>): Expr {
@@ -547,22 +615,23 @@ export abstract class Code extends Types {
     return steps.length > 0 ? this.block(x, [...steps, r]) : { ...r, ty: r.ty === "Never" ? "Never" : this.isUnit(to) ? "Unit" : r.ty }
   }
   protected typeParameters(d: ts.Node): ReadonlyArray<ts.TypeParameterDeclaration> {
-    const f = ts.isVariableDeclaration(d) && d.initializer ? this.strip(d.initializer) : d
+    const f = this.lambdaOf(d) ?? d
     return (ts.isFunctionLike(f) ? (f as ts.SignatureDeclaration).typeParameters : undefined) ?? []
   }
   /** What a call runs: the function in these files, seen through `Effect.fn`. */
   callee(n: ts.CallExpression): ts.Node | undefined {
     const v = this.meant(n.expression)?.valueDeclaration
-    return v && this.inFiles(v) && (ts.isFunctionDeclaration(v) || (ts.isVariableDeclaration(v) && v.initializer && (isLambda(this.strip(v.initializer)) || this.effectFn(v.initializer)))) ? v : undefined
+    return v && this.isReadable(v) && (this.lambdaOf(v) || ts.isFunctionDeclaration(v) || ts.isVariableDeclaration(v) && this.effectFn(v.initializer)) ? v : undefined
   }
   private call(x: ts.CallExpression, want: ts.Type): Expr {
+    if ([x.expression, ...x.arguments].some((e) => this.isRegex(ts.isPropertyAccessExpression(e) ? e.expression : e))) return this.no(x, "regular expression")
     const own = this.apply(x, want, (e) => this.value(e, want))
     if (own) return own
     const l = this.lib(x.expression), a = x.arguments
     if (l && MATH[l]) {
       const op = MATH[l]
       if (a.length !== 1 && op !== "Max" && op !== "Min" || a.length === 0 || a.some(ts.isSpreadElement)) return this.no(x, `${l.slice(3)} with these arguments`)
-      return this.node(x, op === "IsInteger" ? "Bool" : this.type(this.checker.getNumberType(), x), { Math: { op, args: a.map((e) => this.num(e)) } })
+      return this.node(x, op === "IsInteger" || op === "IsFinite" ? "Bool" : this.type(this.checker.getNumberType(), x), { Math: { op, args: a.map((e) => this.num(e)) } })
     }
     if (l) return this.library(l, x, want)
     const d = this.callee(x)
@@ -584,11 +653,17 @@ export abstract class Code extends Types {
     if (this.isNumber(t)) return this.entry(`js/Number/${m}`, [o, ...a], this.t(x), x)
     return this.no(x, `method .${m}`)
   }
+  /** How many arguments does it look at? */
+  private takes(f: ts.Expression): number {
+    const x = this.strip(f)
+    return isLambda(x) ? x.parameters.length : this.t(x).getCallSignatures()[0]?.getParameters().length ?? 0
+  }
   private arrayMethod(x: ts.CallExpression, o: ts.Expression, t: ts.Type, m: string): Expr {
     const a = x.arguments, el = this.args(t)[0]!, f = a[0], ty = (r: ts.Type) => this.type(r, x)
     const count = m === "reduce" ? 2 : 1
+    if (["map", "filter", "reduce", "some", "every", "forEach"].includes(m) && f && a.length === count && this.takes(f) > count) return this.entry(`js/Array/${m}`, [o, ...a], this.t(x), x)
     if (["map", "filter", "reduce", "some", "every", "forEach"].includes(m)) {
-      if (!f || a.length !== count || (isLambda(this.strip(f)) && (this.strip(f) as Lambda).parameters.length > count)) return this.no(x, m === "reduce" && a.length < 2 ? "reduce without a start value" : `.${m} with an index`)
+      if (!f || a.length !== count) return this.no(x, m === "reduce" && a.length < 2 ? "reduce without a start value" : `.${m} with these arguments`)
       const of = this.value(o, t), bind = this.given(f, count - 1, "x", ty(el))
       const cond = () => this.inline(f, [bind], (e) => this.cond(e))
       switch (m) {
@@ -710,9 +785,12 @@ export abstract class Code extends Types {
     const loop = (b: ts.Statement) => { if (!this.top && this.returns(b)) return this.no(s, "return from a nested block"); return body(b) }
     if (ts.isForOfStatement(s) && ts.isVariableDeclarationList(s.initializer) && !s.awaitModifier) {
       const v = s.initializer.declarations[0]!.name, t = this.t(s.expression)
-      if (!ts.isIdentifier(v) || this.kind(t) !== "Array") return this.no(s, "for-of form")
-      const of = this.value(s.expression, t), bind = this.param(v.text, this.type(this.args(t)[0]!, v))
-      return this.scoped(() => { this.forgetIn(s.statement); this.bind(v, bind); return this.node(s, "Unit", { Each: { bind, of, body: loop(s.statement) } }) })
+      if (this.kind(t) !== "Array") return this.no(s, `loop over ${this.show(t)}`)
+      const el = this.args(t)[0]!, of = this.value(s.expression, t), bind = this.param(ts.isIdentifier(v) ? v.text : "item", this.type(el, v))
+      return this.scoped(() => {
+        this.forgetIn(s.statement)
+        if (!ts.isIdentifier(v)) { const steps = this.parts(v, () => this.use(v, bind), el); return this.node(s, "Unit", { Each: { bind, of, body: this.block(s, [...steps, loop(s.statement)]) } }) }
+        this.bind(v, bind); return this.node(s, "Unit", { Each: { bind, of, body: loop(s.statement) } }) })
     }
     if (ts.isWhileStatement(s)) return this.scoped(() => { this.forgetIn(s); const cond = this.branchCond(s.expression); return this.node(s, "Unit", { While: { cond, body: loop(s.statement) } }) })
     if (ts.isForStatement(s)) return this.count(s, loop)
@@ -734,7 +812,7 @@ export abstract class Code extends Types {
     if (!up || !to || this.writes(s.statement, this.sym(v))) return no()
     // the bound is read once, so it must not change inside the loop
     const bound = this.strip(to.right)
-    if (!ts.isNumericLiteral(bound) && !this.constant(bound)) return no("for loop with a changing bound")
+    if (!ts.isNumericLiteral(bound) && !this.constant(bound) && !this.lasts(bound, s.statement)) return no("for loop with a changing bound")
     const from = this.num(d.initializer), end = this.num(bound), bind = this.param(v.text, this.type(this.checker.getNumberType(), v))
     return this.scoped(() => { this.forgetIn(s.statement); this.bind(v, bind); return this.node(s, "Unit", { Count: { bind, from, to: end, last: to.operatorToken.kind === S.LessThanEqualsToken, body: loop(s.statement) } }) })
   }
@@ -744,8 +822,19 @@ export abstract class Code extends Types {
     if (ts.isBinaryExpression(n) && n.operatorToken.kind >= S.FirstAssignment && n.operatorToken.kind <= S.LastAssignment && hit(n.left)) return true
     return ts.forEachChild(n, (c) => this.writes(c, s) || undefined) ?? false
   }
+  /** Is this the length of a list that `body` only reads? */
+  private lasts(e: ts.Expression, body: ts.Node): boolean {
+    if (!ts.isPropertyAccessExpression(e) || e.name.text !== "length" || this.kind(this.t(e.expression)) !== "Array" || !ts.isIdentifier(e.expression) || !this.constant(e.expression)) return false
+    const s = this.sym(e.expression), read = (n: ts.Identifier): boolean => {
+      const p = n.parent, q = p.parent
+      if (ts.isPropertyAccessExpression(p)) return p.name.text === "length" && !(ts.isBinaryExpression(q) && q.left === p)
+      return ts.isElementAccessExpression(p) && p.expression === n && !(ts.isBinaryExpression(q) && q.left === p && q.operatorToken.kind >= S.FirstAssignment && q.operatorToken.kind <= S.LastAssignment)
+    }
+    const only = (n: ts.Node): boolean => ts.isIdentifier(n) && this.sym(n) === s ? read(n) : !ts.forEachChild(n, (c) => !only(c) || undefined)
+    return only(body)
+  }
   protected constant(e: ts.Expression): boolean {
-    if (ts.isIdentifier(e)) { const d = this.sym(e)?.valueDeclaration; return !!d && (ts.isParameter(d) || (ts.isVariableDeclaration(d) && !!(d.parent.flags & ts.NodeFlags.Const))) }
+    if (ts.isIdentifier(e)) { const d = root(this.sym(e)?.valueDeclaration); return !!d && (ts.isParameter(d) || (ts.isVariableDeclaration(d) && !!(d.parent.flags & ts.NodeFlags.Const))) }
     if (ts.isPropertyAccessExpression(e)) { const t = this.t(e.expression); return e.name.text === "length" && (this.isText(t) || this.checker.typeToString(t).startsWith("readonly")) && this.constant(e.expression) }
     return false
   }

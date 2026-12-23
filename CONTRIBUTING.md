@@ -1,6 +1,6 @@
 # Adding to the library
 
-Transfuse knows the language and a few basic functions itself. Everything else is in [`library/`](library): one small file for each function of JavaScript or Effect, written by whoever needed it first. If transfuse says that a function has no entry, you can add it in a few minutes, and your project can use it right away.
+Transfuse knows the language and a few basic functions itself. Pure functions of Effect are read from Effect's own source, in the version the program uses, and need nothing here. Everything else is in [`library/`](library): one small file for each function of JavaScript or Effect, written by whoever needed it first. If transfuse says that a function has no entry, you can add it in a few minutes, and your project can use it right away.
 
 This page is for people and agents alike.
 

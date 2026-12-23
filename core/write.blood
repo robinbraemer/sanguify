@@ -285,6 +285,11 @@ pub fn element(t: Type) -> Type {
 
 priv fn Writer.binding(c: Writer, mut f: Work, bind: Param, value: Expr) -> Vec<Out> {
     if value.ty is .Unit || value.ty is .Never { return c.steps(mut f, value, nowhere()) }
+    // a second name for something that never changes
+    if f.uses.views.contains(bind.id) && value.kind is .Var(from) {
+        f.same.insert(bind.id, c.variable(mut f, value, from))
+        return []
+    }
     if f.uses.views.contains(bind.id) { return one(.Let { id: bind.id, ty: "", value: c.val(mut f, value, bind.ty) }) }
     let v = c.own(mut f, value, bind.ty)
     let out = opened(v)
@@ -577,6 +582,7 @@ priv fn Writer.known(c: Writer, e: Expr) -> Option<bool> {
         .Binary { op, left, right } => {
             if (op is .Equal || op is .NotEqual) && left.kind is .Var(a) && right.kind is .Var(b) && a == b && left.ty is .Number(_) && !c.is_float(left) { .Some(op is .Equal) } else { .None }
         }
+        .Math { op, args } => if (op is .IsFinite || op is .IsInteger) && is_place(args[0]) && !c.is_float(args[0]) { .Some(true) } else { .None },
         _ => .None,
     }
 }
@@ -625,13 +631,15 @@ priv fn Writer.choice(c: Writer, mut f: Work, e: Expr, goal: Goal) -> Vec<Out> {
         if two && goal.want is .Bool && literal(arms[1].body) is .Some(no) {
             // `x.is_some()`, `x is .Some(v) && ..`
             if literal(arms[0].body) is .Some(yes) && yes != no {
-                let ask = match arms[0].pattern {
+                // a branch behind the condition may need the value
+                let named = arms[0].pattern.bound() is .Some(b) && f.uses.read.contains(b.id)
+                let ask = if named { "" } else { match arms[0].pattern {
                     .Some { .. } => if yes { "is_some" } else { "is_none" },
                     .None => if yes { "is_none" } else { "is_some" },
                     .Ok { .. } => if yes { "is_ok" } else { "is_err" },
                     .Err { .. } => if yes { "is_err" } else { "is_ok" },
                     _ => "",
-                }
+                } }
                 if ask != "" { return one(.Method { of: on, name: ask, args: [] }) }
                 let asked: Out = .Is { of: on.clone(), pattern: c.shape(mut f, of, on, arms[0].pattern) }
                 return one(if yes { asked } else { .Before { word: "!", of: asked } })
@@ -1057,6 +1065,9 @@ priv fn is_order(op: Op) -> bool { op is .Less || op is .LessEqual || op is .Gre
 
 priv fn Writer.binary(c: Writer, mut f: Work, e: Expr, op: Op, left: Expr, right: Expr, float: bool) -> Out {
     let sign = sign(op)
+    if (op is .And || op is .Or) && c.known(left) is .Some(always) {
+        return if always == (op is .And) { c.val(mut f, right, .Bool) } else { word(if always { "true" } else { "false" }) }
+    }
     if op is .And || op is .Or { return .Binary { op: sign, left: c.val(mut f, left, .Bool), right: c.val(mut f, right, .Bool) } }
     if is_order(op) {
         if !(left.ty is .Number(_)) {
@@ -1117,6 +1128,7 @@ priv fn Writer.math(c: Writer, mut f: Work, op: MathOp, args: Vec<Expr>, mine: b
             for i in 1..args.len() { o = .Call { name: path.clone(), args: [o, c.val(mut f, args[i], number_type(of))] } }
             fit(o, of, float)
         }
+        .IsFinite => if whole_already { word("true") } else { .Method { of: c.bare(mut f, first, t), name: "is_finite", args: [] } },
         .IsInteger => {
             if whole_already { return word("true") }
             let v = c.val(mut f, first, t)

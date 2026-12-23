@@ -111,7 +111,7 @@ export const convert = async (file: string, name: string, { native = false, all 
   const entries = new Map([...files].flatMap(([key, f]) => { const d = declared(program.getSourceFile(f)!, key); return d ? [[key, d] as const] : [] }))
   const reader = new Reader(program, [...mine, ...paths.map((f) => program.getSourceFile(f)!).filter((f) => f !== source)], entries), own = new Set(mine.map((f) => reader.nameOf(f)))
   const nothing: Converted = { text: "", exact: false, refused: [], types: [], functions: [], gaps: [], unfit: [], fields: [] }
-  const rest = { reader, source, files: mine, library: "", entry: [...entries.values()].find((d) => d.getSourceFile() === source) }
+  const rest = { reader, source, files: mine, library: "", entry: [...files].flatMap(([key, f]) => f === source.fileName ? declared(source, key) ?? [] : [])[0] }
   const bad = unusable(program, mine, (f) => reader.nameOf(f))
   if (bad.length > 0) return { converted: nothing, refused: bad, gaps: [], waiting: new Set(), layers: new Map(), ...rest }
   const leaves = written !== undefined, read = reader.read(source, name, native, all, leaves), refused = [...read.refused], left = new Map(reader.left)

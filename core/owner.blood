@@ -7,6 +7,8 @@ pub struct Uses {
     pub last: Set<u64>
     /// Mentions of a variable that changes later on.
     pub changing: Set<u64>
+    /// Variables that are mentioned anywhere.
+    pub read: Set<u64>
 
     priv alive: Set<u64>
     priv dirty: Set<u64>
@@ -22,7 +24,7 @@ pub struct Uses {
 }
 
 pub fn Uses.of(p: Program, w: World, f: Function) -> Uses {
-    let u = Uses { last: Set.new(), changing: Set.new(), alive: Set.new(), dirty: Set.new(), held: Map.new(), held_dirty: Map.new(), exits: [], owners: Set.new(), views: Map.new() }
+    let u = Uses { last: Set.new(), changing: Set.new(), read: Set.new(), alive: Set.new(), dirty: Set.new(), held: Map.new(), held_dirty: Map.new(), exits: [], owners: Set.new(), views: Map.new() }
     u.owned(f.body)
     let writes: Set<u64> = Set.new()
     f.body.written(mut writes)
@@ -53,7 +55,7 @@ priv fn Expr.written(e: Expr, mut out: Set<u64>) {
 
 /// `let lines = order.lines` needs no copy as long as neither side is written.
 priv fn Uses.looks(mut u: Uses, p: Program, w: World, writes: Set<u64>, e: Expr) {
-    if e.kind is .Let { bind, value } && is_place(value) && !(value.kind is .Var(_)) && !w.copies(p, value.ty) && root(value) is .Some(from) {
+    if e.kind is .Let { bind, value } && is_place(value) && !w.copies(p, value.ty) && root(value) is .Some(from) {
         if !writes.contains(bind.id) && !writes.contains(from) {
             let _ = u.owners.remove(bind.id)
             u.views.insert(bind.id, u.views.lookup(from) ?? from)
@@ -138,6 +140,7 @@ priv fn Uses.one_of(mut u: Uses, count: u64, part: |u64| -> Option<Expr>) {
 priv fn Uses.back(mut u: Uses, e: Expr) {
     match e.kind {
         .Var { id } => {
+            let _ = u.read.insert(id)
             if (u.held_dirty.lookup(id) ?? 0) > 0 || u.dirty.contains(id) { let _ = u.changing.insert(e.id) }
             let free = u.owners.contains(id) && !u.alive.contains(id) && (u.held.lookup(id) ?? 0) == 0
             if free { let _ = u.last.insert(e.id) }

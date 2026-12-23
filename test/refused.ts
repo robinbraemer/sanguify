@@ -3,7 +3,7 @@ import * as fs from "node:fs"
 import * as path from "node:path"
 import { convert } from "../src/package.ts"
 
-const HEAD = `import { Console, Context, Data, Deferred, Effect, Fiber, Layer, Option, Ref, Schedule } from "effect"
+const HEAD = `import { Array as Arr, Console, Context, Data, Deferred, Effect, Fiber, Layer, Option, Ref, Schedule } from "effect"
 class Bad extends Data.TaggedError("Bad")<{ readonly n: number }> {}
 const bad = (n: number): Effect.Effect<number, Bad> => n > 1 ? Effect.fail(new Bad({ n })) : Effect.succeed(n)
 class Out extends Context.Service<Out, { readonly say: (n: number) => Effect.Effect<void> }>()("Out") {}
@@ -79,6 +79,12 @@ const shared: Record<string, string> = {
   spread: `const o: Outer = { inner: { count: n } }; const p = { ...o }; p.inner.count = 7; return o.inner.count`,
   spreadList: `${boxes}; const m = [...l]; m[0]!.count = 7; return l[0]!.count`,
   filtered: `${boxes}; const m = l.filter((x) => x.count === x.count); m[0]!.count = 7; return l[0]!.count`,
+  mappedWithPlace: `${boxes}; const m = l.map((x, i) => x); m[0]!.count = 7; return l[0]!.count`,
+  fromIterable: `${list}; const m = Arr.fromIterable(l); m.push(1); return l.length`,
+  taken: `${boxes}; const m = Arr.take(l, 1); m[0]!.count = 7; return l[0]!.count`,
+  kept: `${boxes}; const m = Arr.filter(l, (x) => x.count > 0); m[0]!.count = 7; return l[0]!.count`,
+  unpacked: `const o: Outer = { inner: { count: n } }; const { inner } = o; inner.count = 7; return o.inner.count`,
+  unpackedList: `${boxes}; for (const { count } of l) { l[0]!.count = count + 1 } const [x] = l; x!.count = 7; return l[0]!.count`,
   mapped: `${boxes}; const m = l.map((x) => x); m[0]!.count = 7; return l[0]!.count`,
   returned: `${box}; const b = same(a); b.count = b.count + 1; return a.count`,
   twice: `${box}; return both(a, a)`,
@@ -126,9 +132,9 @@ for (const [name, body] of Object.entries(shared)) {
   todo.push(() => expect(`shared ${name}`, "change", `${HEAD}${SHARED}const f = (n: number) => ${f}\nEffect.runPromise(f(1).pipe(Effect.flatMap((x) => Console.log(\`\${x}\`))))\n`))
 }
 // the first problem doesn't hide the others
-todo.push(() => expect("every problem", "destructuring", `${HEAD}const a = (n: number) => new Map([[n, 1]]).size
+todo.push(() => expect("every problem", "rest of a destructured value", `${HEAD}const a = (n: number) => new Map([[n, 1]]).size
 const b = (n: number): number => a(n) + 1
-const c = (n: number) => { const { x } = { x: n }; return x }
+const c = (n: number) => { const { x, ...rest } = { x: n, y: 1 }; return x + rest.y }
 Effect.runPromise(Console.log(\`\${b(1)} \${c(2)}\`))
 `))
 // a global object is there once

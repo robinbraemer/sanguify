@@ -155,7 +155,7 @@ priv fn Expr.flow(e: Expr, p: Program, w: World, f: Function, mut n: Numbers) {
                 .Floor | .Ceil | .Trunc | .Round => { n.rounds(args[0], e.ty) }
                 .Sqrt => { n.mark_type(e.ty) }
                 .Abs | .Max | .Min => { for a in args { n.into(a.ty, e.ty) } }
-                .IsInteger => {}
+                .IsInteger | .IsFinite => {}
             }
         }
         .Record { name, fields, base } => {

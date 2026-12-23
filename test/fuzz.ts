@@ -6,6 +6,8 @@ let s = seed * 7919 + 1
 const rnd = (n: number) => { s = (s * 48271) % 2147483647; return s % n }
 const pick = <A>(xs: ReadonlyArray<A>): A => xs[rnd(xs.length)]!
 
+/** Are there two options `o` and `h` to ask? */
+let asked = false
 // Products are kept small: integers beyond 2^53 are a known, documented difference.
 const small = (x: string) => `(${x}) % ${pick([7, 100, 1000])}`
 const num = (d: number): string => {
@@ -21,6 +23,10 @@ const num = (d: number): string => {
     () => `(xs.at(${small(l())}) ?? ${l()})`, () => `xs.slice(${place()}, ${place()}).length`, () => `(xs.find((v) => v > ${l()}) ?? ${l()})`,
     () => `xs.findIndex((v) => ${bool(d - 1)} && v !== ${rnd(9)})`, () => `xs.flatMap((v) => v > ${rnd(9)} ? [v, ${l()}] : []).length`, () => `(${text(d - 1)}).indexOf(${text(0)})`,
     () => `(Number.isNaN(${l()}) ? ${pick(["NaN", "Infinity", "1e20", "9007199254740992"])} : ${l()})`, () => `[xs, [${l()}], []].concat([xs]).length`,
+    // callbacks that look at the position, and functions read from Effect's source
+    () => `xs.reduce((s, v, i) => s + v % 10 * i, ${l()})`, () => `xs.filter((v, i) => v > i && ${bool(d - 1)}).length`, () => `Arr.${pick(["take", "drop"])}(xs, ${place()}).length`,
+    () => `Option.getOrElse(Arr.get(xs, ${l()}), () => ${l()})`, () => `Arr.reduce(xs, ${l()}, (s, v, i) => s - v % 10 * i)`, () => `Arr.appendAll(xs, Arr.takeWhile(xs, (v) => ${bool(d - 1)} && v > ${rnd(9)})).length`,
+    () => asked ? `(Option.isSome(o) && ${bool(d - 1)} && Option.isSome(h) ? ${pick(["o.value - h.value", "h.value", "o.value"])} : ${l()})` : `Math.abs(${l()})`,
     // generic functions
     () => `either(${bool(d - 1)}, ${l()}, ${l()})`, () => `apply(${l()}, (v) => v - ${l()})`
   ])()
@@ -39,16 +45,19 @@ const text = (d: number): string => d === 0 ? pick(["t", '"k"', "u"]) : pick([()
 const PARAMS = "a: number, b: number, c: number, x: number, y: number, p: boolean, q: boolean, t: string, u: string, xs: ReadonlyArray<number>"
 const fn = (i: number): string => {
   const kind = pick(["number", "number", "boolean", "string"] as const), d = 2 + rnd(2)
+  const long = rnd(3) === 0, parts = long && rnd(2) === 0
+  asked = long
   const e = kind === "number" ? num(d) : kind === "boolean" ? bool(d) : text(d)
-  return rnd(3) === 0
-    ? `const f${i} = (${PARAMS}): ${kind} => {\n  let acc = ${rnd(5)}\n  for (const v of xs) {\n    if (v % 3 === 0) continue\n    acc += v % 5${rnd(2) ? " / 2" : ""}\n    if (acc > ${20 + rnd(50)}) break\n  }\n  const r = ${e}\n  return ${kind === "number" ? "acc - r" : kind === "boolean" ? "acc > 5 !== r" : "`${acc} ${r}`"}\n}`
+  return long
+    ? `const f${i} = (${PARAMS}): ${kind} => {\n  let acc = ${rnd(5)}\n  for (const v of xs) {\n    if (v % 3 === 0) continue\n    acc += v % 5${rnd(2) ? " / 2" : ""}\n    if (acc > ${20 + rnd(50)}) break\n  }\n  const o = Arr.get(xs, a % 5), h = Arr.last(xs)
+  const ${parts ? `{ r, at: [, z] } = { r: ${e}, at: [${num(1)}, ${num(1)}] as const }\n  acc += z > 1 ? 1 : 0` : `r = ${e}`}\n  return ${kind === "number" ? "acc - r" : kind === "boolean" ? "acc > 5 !== r" : "`${acc} ${r}`"}\n}`
     : `const f${i} = (${PARAMS}): ${kind} => ${e}`
 }
 /** `x` and `y` are floats only if somebody passes one, and only then NaN and -0 get in. */
 const call = (i: number): string => `const call${i} = () => f${i}(1, 2, 3, 0.5, 1.5, true, false, "a", "b", [1, 2])`
 const out = path.join(import.meta.dir, "..", "out", "fuzz", `fuzz${seed}.ts`)
 // TypeScript would complain about `13 === 0.5`
-await Bun.write(out, `// @ts-nocheck\nexport {}
+await Bun.write(out, `// @ts-nocheck\nimport { Array as Arr, Option } from "effect"\nexport {}
 const either = <A>(yes: boolean, a: A, b: A): A => yes ? a : b
 const apply = <A, B>(a: A, f: (a: A) => B): B => f(a)
 ${Array.from({ length: count }, (_, i) => i % 2 ? fn(i) : `${fn(i)}\n${call(i)}`).join("\n")}\n`)

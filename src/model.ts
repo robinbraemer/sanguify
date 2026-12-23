@@ -35,7 +35,7 @@ export interface Arm { readonly pattern: Pattern; readonly body: Expr }
 export interface Handler { readonly error: string; readonly bind: Param; readonly body: Expr }
 export type Pattern = "Any" | "None" | { readonly Some: { readonly bind: Param } } | { readonly Ok: { readonly bind: Param } } | { readonly Err: { readonly bind: Param } } | { readonly Case: { readonly name: string; readonly bind: Param } }
 export type Op = "Add" | "Subtract" | "Multiply" | "Divide" | "Remainder" | "Less" | "LessEqual" | "Greater" | "GreaterEqual" | "Equal" | "NotEqual" | "And" | "Or"
-export type MathOp = "Floor" | "Ceil" | "Trunc" | "Round" | "Sqrt" | "Abs" | "Max" | "Min" | "IsInteger"
+export type MathOp = "Floor" | "Ceil" | "Trunc" | "Round" | "Sqrt" | "Abs" | "Max" | "Min" | "IsInteger" | "IsFinite"
 
 interface Kinds {
   Bool: { value: boolean }; Number: { text: string }; Text: { value: string }; Join: { parts: ReadonlyArray<Expr> }

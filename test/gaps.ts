@@ -23,7 +23,7 @@ const ADD = "fn add(mut xs: Vec<i64>, n: i64) -> i64 { xs.push(n); xs.len().to_i
 
 const first = run(), stubs = fs.readFileSync(file, "utf8"), main = fs.readFileSync(path.join(dir, "main.blood"), "utf8")
 expect("open functions don't count as done", !first.ok && first.text.includes("3 functions are left for you"), first.text)
-expect("reason and place", first.text.includes("half  test/programs/gaps.ts:7: destructuring") || /half  \S*gaps\.ts:7: destructuring/.test(first.text), first.text)
+expect("reason and place", first.text.includes("half  test/programs/gaps.ts:7: rest of a destructured value") || /half  \S*gaps\.ts:7: rest of a destructured value/.test(first.text), first.text)
 expect("signatures", ["fn half(n: i64) -> f64 requires false", "fn check(n: i64) -> f64 fails { Bad } requires false"].every((s) => stubs.includes(s)), stubs)
 expect("the original as a comment", stubs.includes("//     const half = (n: number): number => {"), stubs)
 expect("what doesn't need them is compared", /checks against your TypeScript: all identical/.test(first.text), first.text)
@@ -61,7 +61,7 @@ expect("written code comes first", !sixth.ok && sixth.text.includes("alone("), s
 const program = path.join(home, "out", "gaps", "program.ts")
 fs.writeFileSync(program, `import { Console, Effect } from "effect"
 const twice = (n: number): number => n * 2
-const half = (n: number): number => { const { x } = { x: twice(n) }; return x / 4 }
+const half = (n: number): number => { const { x, ...rest } = { x: twice(n), by: 4 }; return x / rest.by }
 Effect.runPromise(Console.log(\`\${half(3)}\`))
 `)
 const last = run(program, path.join(out, "program"), "--no-check"), code = fs.readFileSync(path.join(out, "program", "main.blood"), "utf8")

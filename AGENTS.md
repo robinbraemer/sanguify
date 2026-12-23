@@ -30,7 +30,7 @@ bun run fuzz --seed 7                 # 60 random functions
 ## Rules
 
 - **Start from a failing comparison.** To fix a bug or add a feature, first put the smallest TypeScript that shows it into `test/programs/`, then change the converter.
-- **A function belongs in the library, not in the converter.** `library/` has a file for each, with its proof, and grows through the people who use transfuse. `CONTRIBUTING.md` has the rules. The converter only gets what entries can't be built from. If an entry can't be written, find the building block that is missing and add that.
+- **A function belongs in the library, not in the converter.** `library/` has a file for each, with its proof, and grows through the people who use transfuse. `CONTRIBUTING.md` has the rules. What stands somewhere as readable source, such as the pure functions of Effect, is read from there and gets no entry, unless the Blood would be ugly or slow. The converter only gets what entries can't be built from. If an entry can't be written, find the building block that is missing and add that.
 - **What transfuse prints is read by agents.** A refusal says what to do next, so that nobody has to read this repository first.
 - **The original decides what is right.** Compare against TypeScript, never against what the output should probably be.
 - **Written code belongs to whoever wrote it.** Transfuse never changes a function in `gaps.blood`, uses it even if it could convert the original by now, and says so when it no longer fits.
@@ -54,7 +54,7 @@ bun run fuzz --seed 7                 # 60 random functions
 - **One core for all languages.** It decides on numbers, borrowing and layout, and prints. Nothing in it knows the source language, and what the adapter hands over must fit more than one.
 - **Gaps instead of a stop.** Convert every function that can be converted and report all refusals at once. What an agent writes for a gap lives in a file of its own, survives the next conversion and is compared like the rest.
 - **A tree, not text.** The core builds a tree of Blood code and a printer lays it out. The tree is our own: the one in Blood's `compiler/syntax` has no `+=` or `..=`, because its parser rewrites them, and it can't be used without the whole compiler. Look again when Blood offers it as a package. Don't add code that inspects generated strings.
-- **A small core.** It has building blocks, not functions of some library. A generic function is read once for each use, and equal copies are written once.
+- **A small core.** It has building blocks, not functions of some library. A generic function, Effect's own included, is read once for each use, and equal copies are written once.
 - **Blood wherever possible.** The core is Blood. The user's own `blood` builds it on first use, and it is kept until its source changes. Adapters should follow, talking to the checker as a separate process.
 
 ## Where JavaScript and Blood differ

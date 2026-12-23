@@ -5,6 +5,9 @@ import type { Member, Type, TypeDecl } from "./model.ts"
 
 const F = ts.TypeFlags
 
+/** The module of Effect a file is the source of: `Array`, `internal/array`. */
+const moduleOf = (f: ts.SourceFile): string | undefined => /\/node_modules\/effect\/src\/(.*)\.ts$/.exec(f.fileName)?.[1]
+
 /** Code without an exact counterpart. */
 export class Unsupported { constructor(readonly at: ts.SourceFile, readonly line: number, readonly why: string, readonly missing?: string) {} }
 
@@ -28,7 +31,7 @@ export class Types {
   constructor(readonly program: ts.Program, readonly files: ReadonlyArray<ts.SourceFile>) { this.checker = program.getTypeChecker(); this.known_ = new Set(files) }
   private readonly known_: ReadonlySet<ts.SourceFile>
   /** Does the library bring this file, and not the program? */
-  protected shared(_: ts.SourceFile): boolean { return false }
+  protected shared(f: ts.SourceFile): boolean { return moduleOf(f) !== undefined }
   /** What a file is called in messages. */
   nameOf(f: ts.SourceFile): string {
     const near = path.relative(process.cwd(), f.fileName)
@@ -66,6 +69,8 @@ export class Types {
     return a ? this.strip(a) : e
   }
   inFiles(n: ts.Node | undefined): boolean { return !!n && this.known_.has(n.getSourceFile()) }
+  /** Can the code of this function be read? The files of the program can, and the source Effect comes with. */
+  protected isReadable(n: ts.Node | undefined): boolean { return !!n && (this.inFiles(n) || moduleOf(n.getSourceFile()) !== undefined) }
   sym(n: ts.Node): ts.Symbol | undefined {
     const s = ts.isShorthandPropertyAssignment(n.parent) && n.parent.name === n ? this.checker.getShorthandAssignmentValueSymbol(n.parent) : this.checker.getSymbolAtLocation(n)
     return s && s.flags & ts.SymbolFlags.Alias ? this.checker.getAliasedSymbol(s) : s
@@ -75,6 +80,7 @@ export class Types {
 
   /** `Effect.map` for a call or name that belongs to the effect package or a JS global, else undefined. */
   lib(n: ts.Expression): string | undefined {
+    if (moduleOf(n.getSourceFile()) !== undefined) return this.libInside(n)
     if (ts.isPropertyAccessExpression(n) && ts.isIdentifier(n.expression)) {
       const d = this.checker.getSymbolAtLocation(n.expression)?.declarations?.[0]
       if (d && this.isOwn(this.sym(n.expression))) return undefined
@@ -87,6 +93,17 @@ export class Types {
       if (!d && n.text === "undefined") return "undefined"
     }
     return undefined
+  }
+  /** The same in the source of Effect, whose files import each other. What isn't exported has no name for others. */
+  private libInside(n: ts.Expression): string | undefined {
+    if (!ts.isIdentifier(n) && !(ts.isPropertyAccessExpression(n) && ts.isIdentifier(n.expression))) return undefined
+    if (ts.isIdentifier(n) && n.text === "undefined") return "undefined"
+    const d = this.meant(n)?.declarations?.[0], m = d && moduleOf(d.getSourceFile())
+    if (m) return !m.includes("/") && ts.isSourceFile(d.parent.parent?.parent ?? d.parent) && ts.getCombinedModifierFlags(d as ts.Declaration) & ts.ModifierFlags.Export || !m.includes("/") && ts.isFunctionDeclaration(d) && ts.getCombinedModifierFlags(d) & ts.ModifierFlags.Export ? `${m}.${(d as ts.NamedDeclaration).name!.getText()}` : undefined
+    if (!ts.isPropertyAccessExpression(n)) return undefined
+    // `export const Array = globalThis.Array`
+    const o = this.sym(n.expression)?.declarations?.[0], global = o && moduleOf(o.getSourceFile()) ? ts.isVariableDeclaration(o) && /^globalThis\.(\w+)$/.exec(o.initializer?.getText() ?? "")?.[1] : o && (n.expression as ts.Identifier).text
+    return global && ["Math", "Number", "Array", "Object", "JSON", "String"].includes(global) ? `js.${global}.${n.name.text}` : undefined
   }
   /** What `x` or `File.x`, after `import * as File`, stands for. */
   meant(n: ts.Expression): ts.Symbol | undefined {
@@ -118,7 +135,7 @@ export class Types {
       const d = p.valueDeclaration
       // with a default the function always has a value
       if (d && ts.isParameter(d) && d.initializer) return [{ name: p.name, type: this.checker.getTypeAtLocation(d) }]
-      if (!d || !ts.isParameter(d) || !d.dotDotDotToken || !this.isTuple(type)) return [{ name: p.name, type }]
+      if (!d || !ts.isParameter(d) || !d.dotDotDotToken || !this.checker.isTupleType(type)) return [{ name: p.name, type }]
       return this.args(type).map((x, i) => ({ name: `${p.name}${i}`, type: x }))
     })
   }
@@ -129,6 +146,10 @@ export class Types {
   protected isTuple(t: ts.Type): boolean {
     if (!this.checker.isTupleType(t)) return false
     const of = this.args(t), first = of[0]
+    // Blood has no tuple with one part, and a list with one element does the same
+    if (of.length === 1) return false
+    // `[A, ...A[]]` is a list that isn't empty
+    if (first && (t as ts.TupleTypeReference).target.combinedFlags & ts.ElementFlags.Rest && of.every((x) => x === first)) return false
     return !((t as ts.TupleTypeReference).target.readonly && first && of.every((x) => x.isLiteral() && (x.flags & F.StringLike) === (first.flags & F.StringLike)))
   }
   /** Literal types are widened: `"a" | "b"` is text here, and so is `string & Brand<"Id">`, which only the checker tells apart. */
@@ -143,8 +164,17 @@ export class Types {
       const parts = [...new Set(t.types.map((x) => this.wide(x)))].filter((x) => !(x.flags & F.Never))
       return parts.length === 1 ? parts[0]! : t
     }
+    if (t.aliasSymbol?.name === "Exclude" && t.aliasTypeArguments?.length === 2 && t.aliasTypeArguments[1]!.flags & (F.Undefined | F.Null)) return this.without(this.actual(t.aliasTypeArguments[0]!), t.aliasTypeArguments[1]!.flags)
     const p = t.isIntersection() ? t.types.find((x) => this.bound.has(x)) : t, to = p && this.bound.get(p)
-    return !to ? t : t.isIntersection() ? this.checker.getNonNullableType(this.actual(to)) : this.actual(to)
+    if (!to || !t.isIntersection()) return to ? this.actual(to) : t
+    // `A & {}` is there, `A & ({} | undefined)` isn't null
+    const may = t.types.filter((x) => x !== p).reduce((f, x) => f & (x.isUnion() ? x.types.reduce((g, y) => g | y.flags, 0) : x.flags), F.Undefined | F.Null)
+    return this.without(this.actual(to), (F.Undefined | F.Null) & ~may)
+  }
+  /** The type without undefined, null or both. If only one of two goes, it stays as it is, which says too much but nothing wrong. */
+  private without(t: ts.Type, gone: number): ts.Type {
+    const has = t.isUnion() ? t.types.reduce((f, x) => f | x.flags & (F.Undefined | F.Null), 0) : 0
+    return has & ~gone ? t : this.checker.getNonNullableType(t)
   }
   /** Learns from `t`, a type in a generic function, and what it is at the call. */
   protected learn(t: ts.Type, is: ts.Type, into: Map<ts.Type, ts.Type>): void {
@@ -181,7 +211,7 @@ export class Types {
     if (t.isUnion() && t.types.some((x) => names(x) === "Failure") && t.types.some((x) => names(x) === "Success")) return "Exit"
     if (t.isUnion() && t.types.every((x) => names(x) === "Effect")) return "Effect"
     if (n === "Some" || n === "None") return "Option"
-    return n === "Array" || n === "ReadonlyArray" || this.checker.isArrayType(t) || this.checker.isTupleType(t) && !this.isTuple(t) ? "Array" : ""
+    return n === "Array" || n === "ReadonlyArray" || n === "Iterable" || this.checker.isArrayType(t) || this.checker.isTupleType(t) && !this.isTuple(t) ? "Array" : ""
   }
   args(t: ts.Type): readonly ts.Type[] { return typeArgs(this.checker, this.actual(t)) }
   optionArg(t: ts.Type): ts.Type {
@@ -225,7 +255,7 @@ export class Types {
     if (this.isText(t)) return "Text"
     if (t.flags & F.Never) return "Never"
     if (this.isUnit(t)) return "Unit"
-    const arg = (i: number) => this.type(this.args(t)[i]!, at)
+    const arg = (i: number) => this.type(this.args(t)[i] ?? this.no(at, `library type ${this.show(t)}`), at)
     const k = this.kind(t)
     if (k === "Option") return { Option: { of: this.type(this.optionArg(t), at) } }
     if (k === "Array") return { List: { of: arg(0) } }

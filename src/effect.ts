@@ -23,6 +23,13 @@ const spelled = (s: string): Type | undefined => {
 /** `effect/Effect/mapError` for `Effect.mapError`, nothing for other packages. */
 const keyOf = (l: string): string | undefined => l.startsWith("js.") ? l.replaceAll(".", "/") : /^[A-Z]\w*\.\w+$/.test(l) ? `effect/${l.replace(".", "/")}` : undefined
 
+/** A name for a value of this type, if it has a name. */
+const lower = (s: string | undefined): string | undefined => s && /^[A-Z]\w*$/.test(s) ? s[0]!.toLowerCase() + s.slice(1) : undefined
+
+/** A call of another function, with these arguments behind the first ones. */
+interface Partial_ { readonly key: string; readonly more: ReadonlyArray<ts.Expression> }
+const isPartial = (x: object): x is Partial_ => "more" in x
+
 export class Reader extends Code {
   private functions = new Map<ts.Node, Function | Unsupported | string>()
   private layers = new Map<ts.Node, Layer | string>()
@@ -47,9 +54,9 @@ export class Reader extends Code {
 
   constructor(program: ts.Program, files: ReadonlyArray<ts.SourceFile>, private readonly entries: ReadonlyMap<string, ts.VariableDeclaration> = new Map()) { super(program, files); this.brought = new Set([...entries.values()].map((d) => d.getSourceFile())) }
   private readonly brought: ReadonlySet<ts.SourceFile>
-  protected override shared(f: ts.SourceFile): boolean { return this.brought.has(f) && f !== this.files[0] }
+  protected override shared(f: ts.SourceFile): boolean { return this.brought.has(f) && f !== this.files[0] || super.shared(f) }
   override nameOf(f: ts.SourceFile): string {
-    const key = this.shared(f) && [...this.entries].find(([, d]) => d.getSourceFile() === f)?.[0]
+    const key = this.brought.has(f) && f !== this.files[0] && [...this.entries].find(([, d]) => d.getSourceFile() === f)?.[0]
     return key ? `${key} of the library` : super.nameOf(f)
   }
   /** `const stock = yield* Stock` */
@@ -393,14 +400,17 @@ export class Reader extends Code {
    * and short functions are read in place, with the arguments where the parameters are. The rest is called.
    */
   protected override entry(key: string, args: ReadonlyArray<ts.Expression | Ready>, to: ts.Type, at: ts.Expression): Expr {
-    const short = key.startsWith("js/global/") ? key.slice(10) : key.split("/").slice(1).join("."), d = this.entries.get(key)
+    const short = key.startsWith("js/global/") ? key.slice(10) : key.split("/").slice(1).join("."), d = this.entries.get(key) ?? this.source(key)
     if (!d) return this.unknown(key, short, args, to, at)
-    const f = d.initializer as Lambda, types = new Map<ts.Type, ts.Type>(), raw = (n: ts.Node) => this.checker.getTypeAtLocation(n)
+    if (isPartial(d)) return this.entry(d.key, [...args, ...d.more], to, at)
+    const f = this.lambdaOf(d) as Lambda, types = new Map<ts.Type, ts.Type>(), raw = (n: ts.Node) => this.checker.getTypeAtLocation(n)
     if (args.length > f.parameters.length || args.some((a) => !isReady(a) && ts.isSpreadElement(a))) return this.no(at, `${short} with these arguments`)
     args.forEach((a, i) => this.learn(raw(f.parameters[i]!), isReady(a) ? a.type : this.t(a), types))
     const back = this.checker.getSignatureFromDeclaration(f)!.getReturnType()
     this.learn(back, to, types)
-    this.used.add(key)
+    // `B extends A` in the type of a check: A says enough
+    for (const p of this.typeParameters(d)) { const as = p.constraint && types.get(raw(p.constraint)); if (as && !types.has(raw(p))) types.set(raw(p), as) }
+    if (this.entries.has(key)) this.used.add(key)
     if (this.kind(back) === "Effect" || this.isShort(f, args)) return this.inPlace(f, args, types, to, at, short)
     // a default may use the arguments before it, as in `end = xs.length`
     const early: Expr[] = [], old = this.stands, stands = new Map(old), defaults = f.parameters.slice(args.length).flatMap((p) => p.initializer ?? [])
@@ -420,6 +430,21 @@ export class Reader extends Code {
       }, to, at)
       return early.length > 0 ? this.block(at, [...early, call]) : call
     })
+  }
+  /** The function Effect's own source has under this name, or the one it hands most arguments to: `head = get(0)`. */
+  private source(key: string): ts.FunctionDeclaration | ts.VariableDeclaration | Partial_ | undefined {
+    const [, m, name] = /^effect\/(\w+)\/(\w+)$/.exec(key) ?? [], f = m && this.program.getSourceFiles().find((s) => s.fileName.endsWith(`/node_modules/effect/src/${m}.ts`))
+    const s = f && this.checker.getSymbolAtLocation(f)?.exports?.get(name as ts.__String)
+    return s && m !== "Effect" ? this.follow(s) : undefined
+  }
+  private follow(s0: ts.Symbol): ts.FunctionDeclaration | ts.VariableDeclaration | Partial_ | undefined {
+    const s = s0.flags & ts.SymbolFlags.Alias ? this.checker.getAliasedSymbol(s0) : s0
+    const d = s.declarations?.find((x): x is ts.FunctionDeclaration | ts.VariableDeclaration => ts.isVariableDeclaration(x) || ts.isFunctionDeclaration(x) && !!x.body)
+    if (!d || this.lambdaOf(d)) return d
+    const x = this.strip((d as ts.VariableDeclaration).initializer!)
+    if (ts.isCallExpression(x)) { const key = keyOf(this.lib(x.expression) ?? ""); return key ? { key, more: [...x.arguments] } : undefined }
+    const to = ts.isIdentifier(x) || ts.isPropertyAccessExpression(x) ? this.meant(x) : undefined
+    return to && this.follow(to)
   }
   /** Nothing in the library for this call. An entry only helps if its types can be converted. */
   private unknown(key: string, short: string, args: ReadonlyArray<ts.Expression | Ready>, to: ts.Type, at: ts.Expression): never {
@@ -506,7 +531,7 @@ export class Reader extends Code {
   private isGeneric(d: ts.Node): boolean { return this.typeParameters(d).length > 0 || this.shared(d.getSourceFile()) }
   /** A call of a generic function of the program: Blood gets one function for the types it is called with. */
   protected override generic(d: ts.Node, x: ts.CallExpression): Expr {
-    const f = (ts.isVariableDeclaration(d) ? this.strip(d.initializer!) : d) as Lambda, s = this.checker.getResolvedSignature(x)!, types = new Map<ts.Type, ts.Type>(), own = this.checker.getSignatureFromDeclaration(f)!
+    const f = this.lambdaOf(d) as Lambda, s = this.checker.getResolvedSignature(x)!, types = new Map<ts.Type, ts.Type>(), own = this.checker.getSignatureFromDeclaration(f)!
     if (!isLambda(f) && !ts.isFunctionDeclaration(f)) return this.no(x, "generic function")
     const ps = s.getParameters()
     if (x.arguments.some(ts.isSpreadElement) || x.arguments.length > ps.length) return this.no(x, "arguments")
@@ -656,7 +681,7 @@ export class Reader extends Code {
   }
   private functionOf(d: ts.FunctionDeclaration | ts.VariableDeclaration, name: string): Function {
     const init = ts.isVariableDeclaration(d) ? this.strip(d.initializer!) : undefined, wrapped = this.effectFn(init)
-    const n = ts.isFunctionDeclaration(d) ? d : wrapped ?? init!, at = { name, file: this.nameOf(d.getSourceFile()), line: this.line(d), generic: null, public: this.offers && d.getSourceFile() === this.files[0] && (ts.getCombinedModifierFlags(d) & ts.ModifierFlags.Export) !== 0 }
+    const n = this.lambdaOf(d) ?? (ts.isFunctionDeclaration(d) ? d : wrapped ?? init!), at = { name, file: this.nameOf(d.getSourceFile()), line: this.line(d), generic: null, public: this.offers && d.getSourceFile() === this.files[0] && (ts.getCombinedModifierFlags(d) & ts.ModifierFlags.Export) !== 0 }
     if (!ts.isArrowFunction(n) && !ts.isFunctionExpression(n) && !ts.isFunctionDeclaration(n)) {
       const t = this.t(d.name!), effect = this.isEffect(n), row = this.row(t, n)
       return { ...at, params: [], ...row, constant: !effect, body: this.orLeft(name, d, row.result, () => effect ? this.whole(n) : this.value(n, t)) }
@@ -665,13 +690,20 @@ export class Reader extends Code {
     if ((n.asteriskToken && !wrapped) || n.modifiers?.some((m) => m.kind === S.AsyncKeyword)) return this.no(n, "async or generator function")
     // with `Effect.fn` the effect type is on the wrapped function, not on the generator
     const r = wrapped ? this.t(init!).getCallSignatures()[0]!.getReturnType() : this.checker.getSignatureFromDeclaration(n)!.getReturnType(), row = this.row(r, n)
+    const steps: Expr[] = []
     const params = n.parameters.map((p) => {
-      if (!ts.isIdentifier(p.name) || p.dotDotDotToken || p.initializer && !ts.isLiteralExpression(p.initializer) && !this.inLibrary(p)) return this.no(p, "parameter form")
+      if (!ts.isIdentifier(p.name)) {
+        if (p.dotDotDotToken || p.initializer) return this.no(p, "parameter form")
+        const t = this.t(p), v = this.param(lower((t.aliasSymbol ?? t.symbol)?.name) ?? "given", this.type(t, p))
+        steps.push(...this.parts(p.name, () => this.use(p, v), t))
+        return v
+      }
+      if (p.dotDotDotToken || p.initializer && !ts.isLiteralExpression(p.initializer) && !this.inLibrary(p)) return this.no(p, "parameter form")
       const t = this.t(p), v = this.param(p.name.text, this.kind(t) === "Effect" || this.isFunction(t) ? this.code(t, p) : this.type(t, p))
       this.bind(p.name, v)
       return v
     })
-    return { ...at, params, ...row, constant: false, body: this.orLeft(name, d, row.result, () => this.body(n, r)) }
+    return { ...at, params, ...row, constant: false, body: this.orLeft(name, d, row.result, () => { const e = this.body(n, r); return steps.length > 0 ? this.block(n, [...steps, e]) : e }) }
   }
   /** The code of a function, or its place if somebody else has to write it. */
   private orLeft(name: string, d: ts.Node, ty: Type, read: () => Expr): Expr {
@@ -699,7 +731,12 @@ export class Reader extends Code {
   }
   protected override declare(d: ts.VariableDeclaration): Expr | undefined {
     const i = d.initializer && this.strip(d.initializer)
-    if (!ts.isIdentifier(d.name)) return this.no(d, "destructuring")
+    if (!ts.isIdentifier(d.name)) {
+      const x = d.initializer ?? this.no(d, "destructuring"), t = this.t(x)
+      if (this.isPlace(x) && this.constant(this.strip(x))) return this.block(d, this.parts(d.name, () => this.value(x, t), t))
+      const v = this.param("parts", this.type(t, x))
+      return this.block(d, [this.let(d, v, this.value(x, t)), ...this.parts(d.name, () => this.use(d, v), t)])
+    }
     const s = this.sym(d.name)!, name = d.name.text
     if (i && ts.isYieldExpression(i) && i.expression) {
       const x = this.strip(i.expression), c = ts.isIdentifier(x) ? this.sym(x)?.valueDeclaration : undefined
@@ -769,7 +806,7 @@ export class Reader extends Code {
       if (ts.isVariableDeclaration(d) && !isLambda(this.strip(d.initializer!)) && !this.effectFn(d.initializer)) try { this.need(d, d) } catch (e) { if (!(e instanceof Unsupported)) throw e }
       else guard(d.name!.getText(), () => this.need(d, d))
     }
-    const place = (d: ts.Node) => this.files.indexOf(d.getSourceFile())
+    const place = (d: ts.Node) => this.shared(d.getSourceFile()) ? this.files.length : this.files.indexOf(d.getSourceFile())
     const order = [...[...this.functions].flatMap(([d, f]) => typeof f === "object" && !(f instanceof Unsupported) ? [{ d, f }] : []), ...this.copies].sort((a, b) => place(a.d) - place(b.d) || a.d.pos - b.d.pos).map((x) => x.f)
     const program: Program = {
       name, native, types: [...this.decls.values()], services: [...this.services.values()], layers: [...this.layers.values()].flatMap((l) => typeof l === "string" ? [] : [l]),

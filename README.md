@@ -73,10 +73,10 @@ A function transfuse can't convert doesn't stop the others. It goes to `gaps.blo
 
 ```blood
 // app.ts:2
-// Not converted: destructuring
+// Not converted: regular expression
 //
-//     export const half = (n: number): number => { const { x } = { x: twice(n) }; return x / 4 }
-pub fn half(n: i64) -> f64 requires false { half(n) }
+//     export const numbers = (text: string): number => words(text).filter((w) => /^\d+$/.test(w)).length
+pub fn numbers(text: str) -> f64 requires false { numbers(text) }
 ```
 
 Your agent writes the code and runs the same command again. Transfuse keeps it and compares it with the original like everything else:
@@ -90,7 +90,7 @@ Your agent writes the code and runs the same command again. Transfuse keeps it a
 
 ## It learns from everyone who uses it
 
-No converter knows every function there is. When yours meets a new one, it tells your agent how to add it:
+Many functions of Effect are read from the source that comes with it. For the others, and for those of JavaScript, no converter knows every one there is. When yours meets a new one, it tells your agent how to add it:
 
 ```
 app.ts:12: Array.findLast has no entry in the library
@@ -143,8 +143,8 @@ Transfuse is young. It converts programs that use Effect 4, and files with funct
 | Services | `Context.Service`, `Layer.succeed`, `Layer.merge` | layers built by an effect |
 | Concurrency | `concurrency` on `all` and `forEach`, `raceFirst` and `race` if one side waits | fibers, `Deferred`, `Queue`, effects at the same time that print, share state, or wait and can fail |
 | State | `Ref`, local variables, arrays | `Map`, mutable globals, changing an object that has a second name |
-| Language | functions, also generic ones and as arguments, records, tagged unions, optional fields, `Option` | functions kept in a variable or a record, classes with methods, destructuring, `async` |
-| Functions | what is in the [library](library), and what you add | |
+| Language | functions, also generic ones and as arguments, records, tagged unions, optional fields, destructuring, `Option` | functions kept in a variable or a record, classes with methods, regular expressions, `async` |
+| Functions | what Effect's own source says of `Array`, `Option` and `Predicate`, what is in the [library](library), and what you add | |
 | Modules | your files, also those of other packages in a workspace | npm packages |
 
 Three things to know:
