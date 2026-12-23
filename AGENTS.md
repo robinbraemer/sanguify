@@ -34,6 +34,7 @@ Everything below follows from three promises to the user:
 | `test/fuzz.ts` | writes random functions and compares them |
 | `test/fuzz_sharing.ts` | writes random functions that pass changing objects around |
 | `test/program.sh` | converts a whole program and compares its output |
+| `docs/` | the picture in the README, `bun run diagram` renders it |
 | `examples/` | programs for the README, `orders.blood` is generated |
 | `out/` | generated, not in git |
 
@@ -54,6 +55,7 @@ bun run fuzz --seed 7                 # 60 random functions
 
 - **Start from a failing comparison.** To fix a bug or add a feature, first put the smallest TypeScript that shows it into `test/programs/pure.ts` or `examples/`, then change the converter.
 - **The original decides what is right.** Compare against TypeScript, never against what the output should probably be.
+- **A difference is a missing refusal.** The comparison is the safety net. What it catches has to be converted correctly or refused before it runs.
 - **Refuse what you don't handle.** That includes options and extra arguments: an ignored option is a wrong program. Add the case to `test/refused.ts`.
 - **Extend `test/fuzz.ts`** when a new expression is supported. Fixed examples miss combinations.
 - **Check that a new test can fail.** Break the converter on purpose once and see the test notice.
@@ -63,10 +65,16 @@ bun run fuzz --seed 7                 # 60 random functions
 - **The README sells the finished tool with real output.** A visitor should get the value in the first lines. Its terminal output, code, numbers and support table come from real runs, and what doesn't work yet is said so. After a change to the output, copy `out/orders/main.blood` to `examples/orders.blood` and update the excerpt.
 - Use Bun, not npm. Use Effect in TypeScript where it handles errors or resources.
 
-## Direction
+## Design
 
-- **Keep the source language apart from Blood.** Reading types and meaning is specific to TypeScript and Effect, while borrowing, layout and printing belong to Blood. A second language should only need a new first half.
-- **Generate a syntax tree, not text.** The converter builds Blood as strings. Blood's compiler has a syntax tree, a parser and a printer (`compiler/syntax`, `compiler/print`), written in Blood. They are the target once the Blood half is written in Blood too. Until then, don't add code that inspects generated strings.
+`docs/how-it-works.html` shows the parts. Where the code doesn't separate them yet, a change should move it closer.
+
+- **The checker belongs to the language.** Its own compiler knows the types. Use it, never rewrite it, and ask in batches: a few lines of code raise thousands of questions.
+- **One adapter per language.** It reads what the code means, not only its types: what a function needs, how it fails, how a division rounds, who shares an object. It also runs the original for the comparison.
+- **One core for all languages.** It decides on numbers, borrowing and layout, and prints. Nothing in it knows the source language, and what the adapter hands over must fit more than one.
+- **Gaps instead of a stop.** Convert every function that can be converted and report all refusals at once. What an agent writes for a gap lives in a file of its own, survives the next conversion and is compared like the rest.
+- **A small syntax tree of our own, not text.** The one inside Blood's compiler is internal and changes. Don't add code that inspects generated strings.
+- **Blood wherever possible.** Adapter and core should end up in Blood, talking to the checker as a separate process.
 
 ## Where JavaScript and Blood differ
 

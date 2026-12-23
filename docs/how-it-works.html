@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<!-- The picture in the README. `bun run diagram` renders it to how-it-works-light.png and how-it-works-dark.png. -->
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>How transfuse works</title>
+<script>if (location.hash === "#dark") document.documentElement.className = "dark"</script>
+<style>
+  :root { --page: #ffffff; --ink: #1f2328; --soft: #59636e; --line: #8c959f; --box: #f6f8fa; --chip: #ffffff; --blood: #b3202a; --blood-box: #fdf1f1 }
+  .dark { --page: #0d1117; --ink: #f0f6fc; --soft: #9ba5b0; --line: #6e7681; --box: #161b22; --chip: #0d1117; --blood: #ff7b7b; --blood-box: #2a1417 }
+  body { margin: 0; background: var(--page) }
+  svg { display: block; width: 100%; max-width: 960px; height: auto; font: 15px -apple-system, "Segoe UI", system-ui, sans-serif }
+  text { fill: var(--ink) }
+  .title { font-size: 20px; font-weight: 650 }
+  .soft { fill: var(--soft) }
+  .mid { text-anchor: middle }
+  .end { text-anchor: end }
+  .box { fill: var(--box); stroke: var(--line); stroke-width: 1.5 }
+  .chip { fill: var(--chip); stroke: var(--line) }
+  .blood { fill: var(--blood-box); stroke: var(--blood); stroke-width: 2 }
+  .blood-chip { fill: var(--chip); stroke: var(--blood) }
+  .blood-title { fill: var(--blood) }
+  .flow { fill: none; stroke: var(--soft); stroke-width: 2; marker-end: url(#tip) }
+  .tip { fill: var(--soft) }
+  .planned { stroke-dasharray: 5 4 }
+</style>
+<svg viewBox="0 0 960 500" role="img" aria-label="An adapter for each language reads what the code means, one core writes Blood from it, refused code goes to your agent, and the result is compared with the original.">
+  <defs><marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" markerUnits="userSpaceOnUse" orient="auto"><path class="tip" d="M0 0 10 5 0 10z"/></marker></defs>
+
+  <rect class="box" x="20" y="20" width="176" height="164" rx="10"/>
+  <text class="title" x="36" y="52">Your code</text>
+  <rect class="chip" x="36" y="70" width="144" height="28" rx="6"/><text class="mid" x="108" y="89">Effect TypeScript</text>
+  <rect class="chip planned" x="36" y="105" width="144" height="28" rx="6"/><text class="mid soft" x="108" y="124">TypeScript</text>
+  <rect class="chip planned" x="36" y="140" width="144" height="28" rx="6"/><text class="mid soft" x="108" y="159">Kotlin, Java, Go</text>
+
+  <path class="flow" d="M196 102H266"/><text class="mid soft" x="230" y="92">read</text>
+
+  <rect class="box" x="268" y="20" width="176" height="164" rx="10"/>
+  <text class="title" x="284" y="52">Adapter</text>
+  <text class="soft" x="284" y="75">one per language</text>
+  <text x="284" y="107">what it needs</text>
+  <text x="284" y="132">how it can fail</text>
+  <text x="284" y="157">who shares an object</text>
+
+  <path class="flow" d="M444 102H514"/><text class="mid soft" x="478" y="92">meaning</text>
+
+  <rect class="box" x="516" y="20" width="176" height="164" rx="10"/>
+  <text class="title" x="532" y="52">Core</text>
+  <text class="soft" x="532" y="75">one for all languages</text>
+  <text x="532" y="107">integer or float</text>
+  <text x="532" y="132">borrow, move or copy</text>
+  <text x="532" y="157">code you can read</text>
+
+  <path class="flow" d="M692 102H762"/><text class="mid soft" x="726" y="92">write</text>
+
+  <rect class="blood" x="764" y="20" width="176" height="164" rx="10"/>
+  <text class="title blood-title" x="780" y="52">Native Blood</text>
+  <rect class="blood-chip" x="780" y="70" width="144" height="45" rx="6"/><text class="mid" x="852" y="98">generated files</text>
+  <rect class="blood-chip planned" x="780" y="123" width="144" height="45" rx="6"/><text class="mid soft" x="852" y="151">your own files</text>
+
+  <path class="flow" d="M356 184V246"/><text class="soft" x="368" y="220">not certain</text>
+  <rect class="box" x="268" y="248" width="176" height="72" rx="10"/>
+  <text class="title" x="284" y="279">Refused</text>
+  <text class="soft" x="284" y="303">file, line and reason</text>
+
+  <path class="flow" d="M444 284H514"/>
+  <rect class="box" x="516" y="248" width="176" height="72" rx="10"/>
+  <text class="title" x="532" y="279">Your agent</text>
+  <text class="soft" x="532" y="303">fills the gaps</text>
+  <path class="flow planned" d="M692 284H808V186"/>
+
+  <path class="flow" d="M108 184V382"/><text class="soft" x="120" y="356">run the original</text>
+  <path class="flow" d="M896 184V382"/><text class="end soft" x="884" y="356">run the Blood</text>
+
+  <rect class="box" x="20" y="384" width="920" height="64" rx="10"/>
+  <text class="title" x="36" y="423">Compare</text>
+  <text x="142" y="422">Both get the same inputs. If a result differs, you see the shortest input that shows it.</text>
+
+  <path d="M812 477H846" stroke="var(--soft)" stroke-width="2" class="planned"/><text class="soft" x="856" y="482">still to come</text>
+</svg>
+</html>

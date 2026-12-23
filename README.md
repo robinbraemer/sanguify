@@ -67,9 +67,18 @@ Services, layers and typed errors stay what they were. There is no JavaScript en
 - **It never guesses.** Code without an exact counterpart is refused with the file, the line and the reason. That is where your agent takes over.
 - **It costs no tokens** and gives the same result every time.
 
+## How it works
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/how-it-works-dark.png">
+  <img src="docs/how-it-works-light.png" alt="An adapter for each language reads what the code means, one core writes Blood from it, refused code goes to your agent, and the result is compared with the original.">
+</picture>
+
+Only the adapter knows your language. Everything else is shared, so a new language needs a new adapter and nothing more.
+
 ## What works today
 
-Transfuse is young. It converts programs that live in one file and use Effect 4.
+Transfuse is young. It converts programs that live in one file and use Effect 4. One refused place still stops the whole program.
 
 | | Works | Refused for now |
 |---|---|---|
