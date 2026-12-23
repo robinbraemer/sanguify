@@ -3,10 +3,10 @@
     "strict": true,
     "noEmit": true,
     "skipLibCheck": true,
-    "target": "es2023",
+    "target": "esnext",
     "module": "esnext",
     "moduleResolution": "bundler",
     "allowImportingTsExtensions": true
   },
-  "include": ["src", "test", "examples", "docs"]
+  "include": ["src", "library", "test", "examples", "docs"]
 }

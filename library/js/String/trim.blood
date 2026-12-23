@@ -1,0 +1,19 @@
+/// Text without the white space at both ends, as JavaScript counts it.
+pub fn trim(s: str) -> str {
+    let from: u64 = 0
+    while from < s.len() {
+        let c = std.text.decode_char(s, from)
+        if !trim_space(c.c) { break }
+        from += c.len
+    }
+    let to = s.len()
+    while to > from {
+        let start = s.floor_char_boundary(to - 1)
+        if !trim_space(std.text.decode_char(s, start).c) { break }
+        to = start
+    }
+    s[from..to].clone()
+}
+
+/// JavaScript knows the byte order mark as white space, but not U+0085.
+priv fn trim_space(c: std.text.Char) -> bool { c == 0xfeff || c != 0x85 && std.text.is_whitespace(c) }

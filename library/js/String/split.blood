@@ -1,0 +1,11 @@
+/// One text for every UTF-16 unit. Stops at a character that has two, half of it is no text.
+pub fn split_units(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < s.len() {
+        let c = std.text.decode_char(s, at)
+        out.push(s[at..at + if c.c > 0xffff { 1 } else { c.len }].clone())
+        at += c.len
+    }
+    out
+}

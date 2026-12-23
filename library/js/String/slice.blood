@@ -1,0 +1,31 @@
+/// The part from `start` up to `end`, both in UTF-16 units and counted from the end if negative.
+/// Stops where a character would be cut in half.
+pub fn slice(s: str, start: i64, end: i64) -> str {
+    let units = if start < 0 || end < 0 { slice_units(s) } else { 0 }
+    let from = slice_offset(s, if start < 0 { std.num.max(start + units, 0) } else { start })
+    let to = slice_offset(s, if end < 0 { std.num.max(end + units, 0) } else { end })
+    if from >= to { "" } else { s[from..to].clone() }
+}
+
+/// The length in UTF-16 units: one for every character, two for those of four bytes.
+pub fn slice_units(s: str) -> i64 {
+    let n: i64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x80 || b >= 0xc0 { n += if b >= 0xf0 { 2 } else { 1 } }
+    }
+    n
+}
+
+/// Where a UTF-16 position is in bytes, inside of a character if it is between its two units.
+pub fn slice_offset(s: str, units: i64) -> u64 {
+    let left = units
+    let at: u64 = 0
+    while at < s.len() && left > 0 {
+        let b = s.byte(at)
+        if b >= 0xf0 && left == 1 { return at + 1 }
+        left -= if b >= 0xf0 { 2 } else { 1 }
+        at += if b < 0x80 { 1 } else if b < 0xe0 { 2 } else if b < 0xf0 { 3 } else { 4 }
+    }
+    at
+}

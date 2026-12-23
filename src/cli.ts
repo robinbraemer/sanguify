@@ -3,17 +3,25 @@ import { Data, Effect } from "effect"
 import * as fs from "node:fs"
 import * as path from "node:path"
 import { compare, type Report } from "./compare.ts"
+import { OWN } from "./library.ts"
+import { advice } from "./advice.ts"
 import { convert, packageName, writePackage } from "./package.ts"
+import { prove } from "./prove.ts"
 
 const USAGE = `transfuse PROGRAM.ts [OUT_DIR]
+transfuse prove [--brief] ENTRY.ts...
 
 Converts an Effect program to native Blood, checks it against the original and builds it.
 OUT_DIR is transfused/PROGRAM unless given.
 
   --native     format floats the way Blood does (1e17), not the way JavaScript does
-  --no-check   only write the Blood code`
+  --no-check   only write the Blood code
+
+prove compares entries of the library with the functions they stand for, such as
+${OWN}/js/Array/at.ts. CONTRIBUTING.md says how to write one.`
 
 class Refused extends Data.TaggedError("Refused")<{ readonly text: string }> {}
+const needsBlood = Effect.suspend(() => Bun.which("blood") ? Effect.void : Effect.fail(new Refused({ text: "Install Blood first: https://github.com/anomalyco/blood" })))
 
 interface Run { readonly output: string; readonly code: number; readonly ms: number; readonly mb: number }
 /** The fastest of three runs. */
@@ -32,7 +40,25 @@ const checks = (r: Report): { ok: boolean; text: string } => {
   return { ok: false, text: `  ${bad.length} of ${r.rows.length} functions differ from your TypeScript:\n${bad.map((x) => `    ${x.name}(${x.shortest})`).join("\n")}` }
 }
 
+/** Compares entries of the library. Each has a process of its own, the original is stopped when it takes too long. */
+const proving = (args: ReadonlyArray<string>) => Effect.gen(function* () {
+  const files = args.filter((a) => a !== "--brief"), brief = files.length < args.length
+  if (files.length === 0) return yield* new Refused({ text: USAGE })
+  if (files.length === 1) {
+    const p = yield* Effect.promise(() => prove(files[0]!, path.resolve("transfused", ".check")))
+    console.log(`${p.ok ? "proven" : "NOT PROVEN"}  ${p.key}\n${p.lines.map((l) => `  ${l}`).join("\n")}`)
+    if (p.blood && !brief) console.log(`\nThis is how it reads in Blood:\n\n${p.blood.trim()}`)
+    if (!p.ok) process.exitCode = 1
+    return
+  }
+  const codes = yield* Effect.forEach(files, (f) => Effect.promise(() => {
+    return Bun.spawn(["bun", import.meta.filename, "prove", "--brief", f], { stdout: "inherit", stderr: "inherit" }).exited
+  }), { concurrency: 4 })
+  if (codes.some((c) => c !== 0)) process.exitCode = 1
+})
+
 const main = Effect.gen(function* () {
+  if (process.argv[2] === "prove") return yield* needsBlood.pipe(Effect.andThen(proving(process.argv.slice(3))))
   const args = process.argv.slice(2), files = args.filter((a) => !a.startsWith("--")), known = ["--native", "--no-check", "--help"]
   const [input, given] = files
   if (args.includes("--help")) return console.log(USAGE)
@@ -42,10 +68,10 @@ const main = Effect.gen(function* () {
   const name = packageName(path.basename(path.resolve(out)))
 
   if (!fs.existsSync(file)) return yield* new Refused({ text: `${input} does not exist` })
-  if (!Bun.which("blood")) return yield* new Refused({ text: "Install Blood first: https://github.com/anomalyco/blood" })
-  const { converted, refused } = yield* Effect.tryPromise({ try: () => convert(file, name, { native }), catch: (e) => new Refused({ text: `Please report this: ${e instanceof Error ? e.message : String(e)}` }) })
-  if (refused.length > 0) return yield* new Refused({ text: [...refused].sort((a, b) => a.line - b.line).map((r) => `${r.file}:${r.line}: ${r.why}`).join("\n") })
-  yield* Effect.sync(() => writePackage(out, name, converted.text, converted.exact))
+  yield* needsBlood
+  const { converted, refused, library } = yield* Effect.tryPromise({ try: () => convert(file, name, { native }), catch: (e) => new Refused({ text: `Please report this: ${e instanceof Error ? e.message : String(e)}` }) })
+  if (refused.length > 0) return yield* new Refused({ text: [...refused].sort((a, b) => a.line - b.line).map((r) => `${r.file}:${r.line}: ${r.why}`).join("\n") + advice(refused) })
+  yield* Effect.sync(() => writePackage(out, name, converted.text, converted.exact, library))
   const count = converted.functions.filter((f) => f.name !== "main").length
   console.log(`\n  ${count} ${count === 1 ? "function" : "functions"} converted to ${path.join(out, "main.blood")}`)
   if (args.includes("--no-check")) return

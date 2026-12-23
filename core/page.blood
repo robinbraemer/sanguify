@@ -18,7 +18,7 @@ priv fn level(o: Out) -> u64 {
         .Before { .. } => 8,
         .Range { .. } => 1,
         .Number { text, .. } => if text.starts_with("-") { 8 } else { 9 },
-        .Name(_) | .Var(_) | .Text(_) | .Field { .. } | .Index { .. } | .Call { .. } | .Run(_) | .Method { .. } | .Pass(_) | .Record { .. } | .List(_) | .Tuple(_) | .Each { .. } => 9,
+        .Name(_) | .Var(_) | .Text(_) | .Field { .. } | .Index { .. } | .Call { .. } | .Run { .. } | .Method { .. } | .Pass(_) | .Record { .. } | .List(_) | .Tuple(_) | .Each { .. } => 9,
         _ => 0,
     }
 }
@@ -70,7 +70,7 @@ priv fn Page.at(p: Page, o: Out, depth: u64, used: u64) -> str {
 /// Can this be written over several lines?
 priv fn splits(o: Out) -> bool {
     match o {
-        .Name(_) | .Var(_) | .Number { .. } | .Text(_) | .Run(_) | .Index { .. } | .Range { .. } | .Binary { .. } | .Before { .. } | .Each { .. } => false,
+        .Name(_) | .Var(_) | .Number { .. } | .Text(_) | .Run { .. } | .Index { .. } | .Range { .. } | .Binary { .. } | .Before { .. } | .Each { .. } => false,
         .Field { of, .. } => splits(of),
         .Method { of, args, .. } => splits(of) || args.len() > 0 && splits(args[args.len() - 1]),
         .Pass(of) => splits(of),
@@ -141,7 +141,7 @@ priv fn Page.flat(p: Page, o: Out) -> Option<str> {
         .Name(text) => .Some(text.clone()),
         .Var(id) => .Some(p.names.get(id)),
         .Number { text, suffix } => .Some("$text$suffix"),
-        .Run(id) => .Some("${p.names.get(id)}()"),
+        .Run { id, args } => .Some("${p.names.get(id)}(${p.row(args)?})"),
         .Text(parts) => p.text(parts),
         .Field { of, name } => .Some("${p.operand(of, 9)?}.$name"),
         .Index { of, at } => .Some("${p.operand(of, 9)?}[${p.flat(at)?}]"),

@@ -15,7 +15,7 @@ pub enum Out {
     Index { of: Out, at: Out }
     Call { name: str, args: Vec<Out> }
     /// Calls the closure a parameter holds.
-    Run { id: u64 }
+    Run { id: u64, args: Vec<Out> }
     Method { of: Out, name: str, args: Vec<Out> }
     /// `-x`, `!x`, `mut x`, `move x`
     Before { word: str, of: Out }
@@ -140,7 +140,7 @@ priv fn Names.shape(mut n: Names, s: Shape) {
 priv fn Names.note(mut n: Names, o: Out) {
     match o {
         .Var(id) => { let _ = n.used.insert(id) }
-        .Run(id) => { let _ = n.used.insert(id) }
+        .Run { id, .. } => { let _ = n.used.insert(id) }
         // a variable with the name of a function that is called next to it would hide it
         .Call { name, .. } => { let _ = n.called.insert(name.clone()) }
         .Name(name) => { let _ = n.called.insert(name.clone()) }
@@ -243,11 +243,11 @@ pub fn each_part(o: Out, f: |Out| -> ()) {
         .Name(_) => {}
         .Var(_) => {}
         .Number { .. } => {}
-        .Run(_) => {}
         .Text(parts) => { for p in parts { if p is .Hole(of) { f(of) } } }
         .Field { of, .. } => { f(of) }
         .Index { of, at } => { f(of); f(at) }
         .Call { args, .. } => { for x in args { f(x) } }
+        .Run { args, .. } => { for x in args { f(x) } }
         .Method { of, args, .. } => {
             f(of)
             for x in args { f(x) }

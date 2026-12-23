@@ -53,6 +53,8 @@ pub fn World.fields(w: World, p: Program, name: str, case: str) -> view Vec<Memb
     of.cases[0].fields
 }
 
+pub fn before_dot(path: str) -> str { path.split(".")[0].clone() }
+
 pub fn after_dot(path: str) -> str {
     let parts = path.split(".")
     parts[parts.len() - 1].clone()
@@ -71,6 +73,7 @@ pub fn binds(e: Expr) -> Vec<Param> {
         .EachTogether { bind, .. } => [bind.clone()],
         .Fold { total, bind, .. } => [total.clone(), bind.clone()],
         .Attempt { handlers, .. } => [h.bind.clone() for h in handlers],
+        .Lambda { params, .. } => params.clone(),
         .Match { arms, .. } => {
             let out: Vec<Param> = []
             for a in arms { if a.pattern.bound() is .Some(b) { out.push(b.clone()) } }
@@ -99,7 +102,6 @@ pub fn each_child(e: Expr, f: |Expr| -> ()) {
         .Number { .. } => {}
         .Text { .. } => {}
         .Var { .. } => {}
-        .Run { .. } => {}
         .None => {}
         .Break => {}
         .Continue => {}
@@ -108,6 +110,9 @@ pub fn each_child(e: Expr, f: |Expr| -> ()) {
         .Part { of, .. } => { f(of) }
         .Index { of, at } => { f(of); f(at) }
         .Call { args, .. } => { for x in args { f(x) } }
+        .Native { args, .. } => { for x in args { f(x) } }
+        .Run { args, .. } => { for x in args { f(x) } }
+        .Lambda { body, .. } => { f(body) }
         .Operation { args, .. } => { for x in args { f(x) } }
         .Not { of } => { f(of) }
         .Negate { of } => { f(of) }
@@ -149,8 +154,6 @@ pub fn each_child(e: Expr, f: |Expr| -> ()) {
         .Contains { of, value } => { f(of); f(value) }
         .Length { of } => { f(of) }
         .TextLength { of } => { f(of) }
-        .JoinText { of, separator } => { f(of); f(separator) }
-        .TextOp { of, with, .. } => { f(of); f(with) }
         .Print { text } => { f(text) }
         .Fail { error } => { f(error) }
         .Attempt { body, handlers, rest } => {

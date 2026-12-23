@@ -1,0 +1,5 @@
+/// Where `part` starts in UTF-16 units, or -1.
+pub fn index_of(s: str, part: str) -> i64 {
+    let at = s.find(part) catch { _ => return -1 }
+    slice_units(s[0..at])
+}

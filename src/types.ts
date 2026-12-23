@@ -6,21 +6,25 @@ import type { Member, Type, TypeDecl } from "./model.ts"
 const F = ts.TypeFlags
 
 /** Code without an exact counterpart. */
-export class Unsupported { constructor(readonly file: string, readonly line: number, readonly why: string) {} }
+export class Unsupported { constructor(readonly at: ts.SourceFile, readonly line: number, readonly why: string, readonly missing?: string) {} }
 
 export const typeArgs = (checker: ts.TypeChecker, t: ts.Type): readonly ts.Type[] =>
   t.aliasTypeArguments ?? ((t as ts.ObjectType).objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(t as ts.TypeReference) : [])
 
-/** The expression without parentheses and type annotations. */
-export const strip = (e: ts.Expression): ts.Expression =>
-  ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isNonNullExpression(e) || ts.isSatisfiesExpression(e) ? strip(e.expression) : e
-
 export class Types {
   readonly checker: ts.TypeChecker
-  protected ids = 0
+  /** Number slot 0 is an integer and 1 a float, for functions of Blood. */
+  protected ids = 2
   readonly decls = new Map<string, TypeDecl>()
-  private shapes = new Map<ts.Type, string>()
+  protected shapes = new Map<ts.Type, string>()
+  /** What a parameter of an inlined function stands for: the argument, as it is written at the call. */
+  protected stands = new Map<ts.Symbol, ts.Expression>()
+  /** The types a generic function is read with. */
+  protected bound = new Map<ts.Type, ts.Type>()
+  /** The call an inlined function is read for. */
+  protected site: ts.Node | undefined
 
+  /** `files` are converted: the program first, then what the library brings. */
   constructor(readonly program: ts.Program, readonly files: ReadonlyArray<ts.SourceFile>) { this.checker = program.getTypeChecker() }
 
   /** Numbers for expressions, variables and number types come from the same row. */
@@ -30,9 +34,25 @@ export class Types {
 
   no(n: ts.Node, why: string): never {
     const f = n.getSourceFile()
-    throw new Unsupported(path.basename(f.fileName), this.line(n), why)
+    throw new Unsupported(f, f.getLineAndCharacterOfPosition(n.getStart()).line + 1, why)
   }
-  protected line(n: ts.Node): number { const f = n.getSourceFile(); return f.getLineAndCharacterOfPosition(n.getStart()).line + 1 }
+  /** The line in the function that is being read. */
+  protected line(n: ts.Node): number {
+    const f = n.getSourceFile()
+    if (this.site && f !== this.site.getSourceFile() && f !== this.files[0]) return this.line(this.site)
+    return f.getLineAndCharacterOfPosition(n.getStart()).line + 1
+  }
+  /** The expression without parentheses and type annotations. A parameter of an inlined function is its argument. */
+  strip(e: ts.Expression): ts.Expression {
+    if (ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isNonNullExpression(e) || ts.isSatisfiesExpression(e)) return this.strip(e.expression)
+    if (this.stands.size > 0 && ts.isPropertyAccessExpression(e) && ts.isIdentifier(e.expression)) {
+      // `options.onSuccess`, where the options are written down at the call
+      const o = this.strip(e.expression), p = o !== e.expression && ts.isObjectLiteralExpression(o) ? o.properties.find((q) => q.name?.getText() === e.name.text) : undefined
+      return p && ts.isPropertyAssignment(p) ? this.strip(p.initializer) : e
+    }
+    const s = this.stands.size > 0 && ts.isIdentifier(e) ? this.sym(e) : undefined, a = s && this.stands.get(s)
+    return a ? this.strip(a) : e
+  }
   inFiles(n: ts.Node | undefined): boolean { return !!n && this.files.includes(n.getSourceFile()) }
   sym(n: ts.Node): ts.Symbol | undefined {
     const s = ts.isShorthandPropertyAssignment(n.parent) && n.parent.name === n ? this.checker.getShorthandAssignmentValueSymbol(n.parent) : this.checker.getSymbolAtLocation(n)
@@ -45,16 +65,18 @@ export class Types {
   lib(n: ts.Expression): string | undefined {
     if (ts.isPropertyAccessExpression(n) && ts.isIdentifier(n.expression)) {
       const d = this.checker.getSymbolAtLocation(n.expression)?.declarations?.[0]
-      if (d && (ts.isImportSpecifier(d) || ts.isNamespaceImport(d) || ts.isImportClause(d))) return `${ts.isImportSpecifier(d) ? (d.propertyName ?? d.name).text : path.basename(this.importPath(d))}.${n.name.text}`
+      if (d && (ts.isImportSpecifier(d) || ts.isNamespaceImport(d) || ts.isImportClause(d))) return `${ts.isImportSpecifier(d) ? (d.propertyName ?? d.name).text : this.module(d)}.${n.name.text}`
       if (d && !this.inFiles(d) && ["Math", "Number", "Array", "Object", "console", "JSON", "String", "Date"].includes(n.expression.text)) return `js.${n.expression.text}.${n.name.text}`
     }
     if (ts.isIdentifier(n)) {
       const d = this.checker.getSymbolAtLocation(n)?.declarations?.[0]
-      if (d && ts.isImportSpecifier(d) && !this.importPath(d).startsWith(".")) return `${path.basename(this.importPath(d))}.${(d.propertyName ?? d.name).text}`
+      if (d && ts.isImportSpecifier(d) && !this.importPath(d).startsWith(".")) return `${this.module(d)}.${(d.propertyName ?? d.name).text}`
       if (!d && n.text === "undefined") return "undefined"
     }
     return undefined
   }
+  /** `Effect` for `effect/Effect`; other packages keep their whole name. */
+  private module(n: ts.Node): string { const p = this.importPath(n); return p.startsWith("effect/") ? path.basename(p) : p }
   private importPath(n: ts.Node): string {
     while (!ts.isImportDeclaration(n)) n = n.parent
     return (n.moduleSpecifier as ts.StringLiteral).text
@@ -73,6 +95,8 @@ export class Types {
     return s.getParameters().flatMap((p) => {
       const type = this.checker.getTypeOfSymbolAtLocation(p, at)
       const d = p.valueDeclaration
+      // with a default the function always has a value
+      if (d && ts.isParameter(d) && d.initializer) return [{ name: p.name, type: this.checker.getTypeAtLocation(d) }]
       if (!d || !ts.isParameter(d) || !d.dotDotDotToken || !this.checker.isTupleType(type)) return [{ name: p.name, type }]
       return this.args(type).map((x, i) => ({ name: `${p.name}${i}`, type: x }))
     })
@@ -81,9 +105,45 @@ export class Types {
   // ---------------------------------------------------------------- types
 
   /** Literal types are widened: `"a" | "b"` is text here. */
-  wide(t: ts.Type): ts.Type { return this.checker.getBaseTypeOfLiteralType(t) }
+  wide(t: ts.Type): ts.Type { return this.checker.getBaseTypeOfLiteralType(this.actual(t)) }
+  /** A type parameter is the type it stands for, also inside `NonNullable<T>`. */
+  actual(t: ts.Type): ts.Type {
+    if (this.bound.size === 0) return t
+    if (t.isUnion() && t.types.some((x) => this.bound.has(x))) {
+      const parts = [...new Set(t.types.map((x) => this.wide(x)))].filter((x) => !(x.flags & F.Never))
+      return parts.length === 1 ? parts[0]! : t
+    }
+    const p = t.isIntersection() ? t.types.find((x) => this.bound.has(x)) : t, to = p && this.bound.get(p)
+    return !to ? t : t.isIntersection() ? this.checker.getNonNullableType(this.actual(to)) : this.actual(to)
+  }
+  /** Learns from `t`, a type in a generic function, and what it is at the call. */
+  protected learn(t: ts.Type, is: ts.Type, into: Map<ts.Type, ts.Type>): void {
+    if (this.kind(t) === "Option" && this.kind(is) === "Option") return this.learn(this.args(t)[0]!, this.optionArg(is), into)
+    if (t.flags & F.TypeParameter) { if (!into.has(t) && !(is.flags & F.Any)) into.set(t, this.wide(is)); return }
+    if (t.isUnion()) {
+      // `A | undefined` against `string | undefined`
+      const open = t.types.filter((x) => x.flags & F.TypeParameter), rest = t.types.filter((x) => !(x.flags & F.TypeParameter))
+      if (open.length === 1 && !into.has(open[0]!)) {
+        const left = this.optional(t) ? this.checker.getNonNullableType(is) : is
+        if (rest.every((x) => x.flags & (F.Undefined | F.Null))) into.set(open[0]!, this.wide(left))
+      }
+      return
+    }
+    const f = t.getCallSignatures()[0], g = is.getCallSignatures()[0]
+    if (f && g) {
+      f.getParameters().forEach((p, i) => { const q = g.getParameters()[i]; if (q) this.learn(this.checker.getTypeOfSymbol(p), this.checker.getTypeOfSymbol(q), into) })
+      return this.learn(f.getReturnType(), g.getReturnType(), into)
+    }
+    if (t.symbol && t.symbol.flags & ts.SymbolFlags.TypeLiteral) for (const p of t.getProperties()) {
+      const q = is.getProperty(p.name)
+      if (q) this.learn(this.checker.getTypeOfSymbol(p), this.checker.getTypeOfSymbol(q), into)
+    }
+    const a = this.args(t), b = is.isUnion() && this.kind(is) === "Effect" ? this.effectArgs(is, this.files[0]!) : this.args(is)
+    a.forEach((x, i) => { if (b[i]) this.learn(x, b[i]!, into) })
+  }
   t(n: ts.Node): ts.Type { return this.wide(this.checker.getTypeAtLocation(n)) }
-  kind(t: ts.Type): string {
+  kind(t0: ts.Type): string {
+    const t = this.actual(t0)
     const names = (x: ts.Type) => x.aliasSymbol?.name ?? x.symbol?.name ?? ""
     const n = names(t)
     if (["Option", "Effect", "Exit", "Result", "Either", "Fiber", "Deferred", "Ref", "Layer"].includes(n)) return n
@@ -93,7 +153,7 @@ export class Types {
     if (n === "Some" || n === "None") return "Option"
     return n === "Array" || n === "ReadonlyArray" || this.checker.isArrayType(t) ? "Array" : ""
   }
-  args(t: ts.Type): readonly ts.Type[] { return typeArgs(this.checker, t) }
+  args(t: ts.Type): readonly ts.Type[] { return typeArgs(this.checker, this.actual(t)) }
   optionArg(t: ts.Type): ts.Type {
     if (t.isUnion()) return this.optionArg(t.types.find((x) => this.args(x).length > 0 && !(this.args(x)[0]!.flags & F.Never)) ?? t.types[0]!)
     return this.args(t)[0]!
@@ -103,17 +163,18 @@ export class Types {
     const list = t.isUnion() ? t.types.map((x) => this.args(x)) : [this.args(t)]
     const merge = (i: number): ts.Type => {
       const xs = [...new Set(list.map((a) => this.wide(a[i] ?? this.no(at, "effect type"))))].filter((x) => !(x.flags & F.Never))
-      if (xs.length <= 1) return xs[0] ?? list[0]![i]!
+      if (xs.length <= 1) return xs[0] ?? this.wide(list[0]![i]!)
       return this.no(at, "branches with different effect types")
     }
     return [merge(0), merge(1), merge(2)]
   }
   /** May be missing: `T | undefined`. */
-  optional(t: ts.Type): boolean { return t.isUnion() && t.types.some((x) => x.flags & (F.Undefined | F.Null)) }
-  isUnit(t: ts.Type): boolean { return (t.flags & (F.Void | F.Undefined)) !== 0 }
-  isNumber(t: ts.Type): boolean { return (t.flags & F.NumberLike) !== 0 }
-  isText(t: ts.Type): boolean { return (t.flags & F.StringLike) !== 0 || (t.isUnion() && t.types.every((x) => x.flags & F.StringLike)) }
-  isBool(t: ts.Type): boolean { return (t.flags & F.BooleanLike) !== 0 || (t.isUnion() && t.types.every((x) => x.flags & F.BooleanLike)) }
+  optional(t0: ts.Type): boolean { const t = this.actual(t0); return t.isUnion() && t.types.some((x) => x.flags & (F.Undefined | F.Null)) }
+  isFunction(t: ts.Type): boolean { return this.actual(t).getCallSignatures().length > 0 }
+  isUnit(t: ts.Type): boolean { return (this.actual(t).flags & (F.Void | F.Undefined)) !== 0 }
+  isNumber(t: ts.Type): boolean { return (this.actual(t).flags & F.NumberLike) !== 0 }
+  isText(t0: ts.Type): boolean { const t = this.actual(t0); return (t.flags & F.StringLike) !== 0 || (t.isUnion() && t.types.every((x) => x.flags & F.StringLike)) }
+  isBool(t0: ts.Type): boolean { const t = this.actual(t0); return (t.flags & F.BooleanLike) !== 0 || (t.isUnion() && t.types.every((x) => x.flags & F.BooleanLike)) }
 
   private isError(t: ts.Type): boolean { return !!t.getProperty("_tag") && !!t.getProperty("stack") }
   fields(t: ts.Type): ts.Symbol[] {
@@ -161,7 +222,8 @@ export class Types {
   errors(e: ts.Type, at: ts.Node): ReadonlyArray<{ readonly name: string; readonly type: ts.Type }> {
     if (e.flags & F.Never) return []
     const found = new Map<string, ts.Type>()
-    for (const x of e.isUnion() ? e.types : [e]) found.set(this.isText(x) ? this.wrapper("Failure", "Text") : this.isNumber(x) ? this.wrapper("FailureCode", undefined) : this.record(x, at), x)
+    const all = (t: ts.Type): ts.Type[] => { const x = this.wide(t); return x.isUnion() ? x.types.flatMap(all) : x.flags & F.Never ? [] : [x] }
+    for (const x of all(e)) found.set(this.isText(x) ? this.wrapper("Failure", "Text") : this.isNumber(x) ? this.wrapper("FailureCode", undefined) : this.record(x, at), x)
     return [...found].map(([name, type]) => ({ name, type })).sort((a, b) => a.name < b.name ? -1 : 1)
   }
   private wrapper(name: string, ty: Type | undefined): string {

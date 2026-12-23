@@ -38,6 +38,7 @@ priv fn Origins.collect(mut n: Origins, e: Expr) {
         .Fold { bind, .. } => { n.elements.insert(bind.id, bind.name.clone()) }
         .Match { arms, .. } => { for a in arms { if a.pattern.bound() is .Some(b) { n.elements.insert(b.id, b.name.clone()) } } }
         .EachTogether { bind, .. } => { n.elements.insert(bind.id, bind.name.clone()) }
+        .Lambda { params, .. } => { for x in params { n.elements.insert(x.id, x.name.clone()) } }
         _ => {}
     }
     each_child(e, { c => n.collect(c) })
@@ -54,7 +55,7 @@ priv fn is_made(e: Expr) -> bool {
         .Tuple(_) => true,
         .Map { .. } => true,
         .Filter { .. } => true,
-        .TextOp { .. } => true,
+        .Native { .. } => true,
         .If { yes, no, .. } => is_made(yes) && (no is .None || no is .Some(x) && is_made(x)),
         _ => false,
     }

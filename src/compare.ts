@@ -140,7 +140,7 @@ class Inputs {
       const { source } = this.r, name = signature.name
       const d = source.statements.flatMap((s): ReadonlyArray<ts.VariableDeclaration | ts.FunctionDeclaration> => ts.isFunctionDeclaration(s) ? [s] : ts.isVariableStatement(s) ? s.declarationList.declarations : []).find((x) => x.name?.getText() === name)!
       const s = d && this.types.checker.getTypeAtLocation(d.name!).getCallSignatures()[0]
-      if (!s) return [] // a constant, or a function inside another one
+      if (!s || s.typeParameters) return [] // a constant, or a function inside another one
       const r = s.getReturnType(), effect = this.types.kind(r) === "Effect", [A, E] = effect ? this.types.effectArgs(r, d) : [r, undefined]
       const params = this.types.parameters(s, d).map((p, i) => ({ t: p.type, ...signature.params[i]! }))
       return [{ name, blood: signature.blood, params, result: { t: A, ty: signature.result }, effect, errors: E ? this.types.errors(E, d) : [], signature }]
@@ -163,11 +163,16 @@ const written = (t: Type): string => {
   return "Named" in t ? t.Named.name : "()"
 }
 
+/** Does the original count beyond what a float holds exactly? An integer goes on exactly there. */
+const beyond = (v: unknown): boolean => typeof v === "number" ? Number.isInteger(v) && Math.abs(v) > Number.MAX_SAFE_INTEGER : typeof v === "object" && v !== null && Object.values(v).some(beyond)
+
 const show = (v: unknown): string => JSON.stringify(v, (_, x) => typeof x === "number" && (!Number.isFinite(x) || Object.is(x, -0)) ? `<${Object.is(x, -0) ? "-0" : x}>` : x === undefined ? "<undefined>" : x) ?? "undefined"
 
 /** The program without its last step: functions and layers become exports. */
-const original = (src: ts.SourceFile, names: string[], layers: string[]): string => {
-  const text = src.statements.filter((s) => !ts.isExpressionStatement(s)).map((s) => s.getFullText()).join("")
+const original = (src: ts.SourceFile, names: string[], layers: string[], entry: ts.Node | undefined): string => {
+  // an entry stands for the library's own function, which its proof has to call
+  const own = (s: ts.Statement) => entry !== undefined && (s === entry.parent.parent || ts.isImportDeclaration(s) && (s.moduleSpecifier as ts.StringLiteral).text === "transfuse")
+  const text = src.statements.filter((s) => !ts.isExpressionStatement(s) && !own(s)).map((s) => s.getFullText()).join("")
   return `${text}\nexport const __fns = { ${names.join(", ")} }\nexport const __layers = [${layers.join(", ")}]\n`
 }
 
@@ -194,22 +199,23 @@ class Original {
   close(): void { this.child?.kill("SIGKILL"); this.child = undefined }
 }
 
-export interface Row { readonly name: string; readonly inputs: number; readonly differ: number; readonly shortest: string | undefined; readonly beyond: number; readonly zeros: number }
-export interface Report { readonly rows: ReadonlyArray<Row>; readonly skipped: ReadonlyArray<readonly [string, string]>; readonly notes: ReadonlyArray<string>; readonly error: string | undefined }
+export interface Row { readonly name: string; readonly takes: number; /** Does it take integers? */ readonly numbers: boolean; readonly inputs: number; readonly differ: number; readonly shortest: string | undefined; readonly beyond: number; readonly zeros: number }
+/** `used` names the entries of the library that took part, `blood` is what was compared. */
+export interface Report { readonly used: ReadonlySet<string>; readonly blood: string; readonly rows: ReadonlyArray<Row>; readonly skipped: ReadonlyArray<readonly [string, string]>; readonly notes: ReadonlyArray<string>; readonly error: string | undefined }
 
 /** Compares every function of `file`; the generated test package goes to `dir`. */
-export const compare = async (file: string, dir: string, { cases = 300, seed = 1, native = false } = {}): Promise<Report> => {
+export const compare = async (file: string, dir: string, { cases = 300, seed = 1, native = false, floats = false, library = undefined as string | undefined } = {}): Promise<Report> => {
   const notes: string[] = [], rows: Row[] = []
-  const name = `${packageName(path.basename(file, ".ts"))}_compare`, out = path.join(dir, name), r = await convert(file, name, { native, all: true })
+  const name = `${packageName(path.basename(file, ".ts"))}_${floats ? "floats" : "compare"}`, out = path.join(dir, name), r = await convert(file, name, { native, all: true, floats, ...(library ? { library } : {}) }), used = r.reader.used, blood = r.converted.text + r.library
   const inputs = new Inputs(r), found = inputs.targets(), skipped = r.refused.map((x): [string, string] => [x.within || path.basename(file), `${x.file}:${x.line}: ${x.why}`])
   inputs.rand = random(seed)
   fs.mkdirSync(out, { recursive: true })
-  fs.writeFileSync(path.join(out, "original.ts"), original(r.source, found.map((t) => t.name), [...r.layers.values()]))
+  fs.writeFileSync(path.join(out, "original.ts"), original(r.source, found.map((t) => t.name), [...r.layers.values()], r.entry))
   const ts_ = new Original(path.join(out, "original.ts"))
   const chunks: string[] = [], tested = new Map<string, Case[]>()
   for (const t of found) {
     if (t.signature.prints) { skipped.push([t.name, "prints instead of returning"]); continue }
-    if (t.params.some((p) => typeof p.ty === "object" && "Action" in p.ty)) { skipped.push([t.name, "takes an effect"]); continue }
+    if (t.params.some((p) => typeof p.ty === "object" && "Code" in p.ty)) { skipped.push([t.name, "takes a function or an effect"]); continue }
     try {
       const ps = t.params, list: Case[] = [], cols = ps.map((p) => inputs.specials(p)), all: Array<{ args: unknown[]; extreme: boolean }> = []
       const add = (i: number, v: unknown, extreme: boolean) => all.push({ args: ps.map((p, j) => j === i ? v : inputs.value(p)), extreme })
@@ -223,13 +229,15 @@ export const compare = async (file: string, dir: string, { cases = 300, seed = 1
         const shown = args.map(show).join(", ")
         const lets = args.map((a, i) => `    let a${i}: ${written(ps[i]!.ty)} = ${inputs.literal(a, ps[i]!)}`)
         const call = `${t.blood}(${ps.map((p, i) => p.changes ? `mut a${i}` : `a${i}`).join(", ")})`
-        let test: string, expected: string
+        let test: string, expected: string, far = extreme
         try {
           const a = await ts_.call(t.name, t.effect, args)
           if (a === undefined) { slow++; continue }
           if (a.kind === "defect") { thrown++; continue }
           if (JSON.stringify(a.value).length > 20000) { large++; continue }
-          const value = decode(a.value), error = a.kind === "error" ? value : undefined, after = a.args.map(decode)
+          const value = decode(a.value)
+          far ||= beyond(value)
+          const error = a.kind === "error" ? value : undefined, after = a.args.map(decode)
           const post = ps.map((p, i) => p.changes ? ` && a${i} == ${inputs.literal(after[i], p)}` : "").join("")
           const rt = written(t.result.ty)
           if (error !== undefined) {
@@ -245,11 +253,11 @@ export const compare = async (file: string, dir: string, { cases = 300, seed = 1
             test = `${t.errors.length ? `try ${body} catch { _ => false }` : body}${post}`
           }
         } catch (e) {
-          if (e instanceof Misfit) { list.push({ shown: `${shown} gives ${e.message}`, extreme }); blocks.push(`report__("${t.blood}", ${list.length - 1}, false)`); continue }
+          if (e instanceof Misfit) { list.push({ shown: `${shown} gives ${e.message}`, extreme: far }); blocks.push(`report__("${t.blood}", ${list.length - 1}, false)`); continue }
           if (!(e instanceof NoLiteral)) throw e // a fault of this test, not of the input
           hidden++; continue
         }
-        list.push({ shown: `${shown} should give ${expected}`, extreme })
+        list.push({ shown: `${shown} should give ${expected}`, extreme: far })
         blocks.push(`std.sys.Stdio.write_out("@ ${t.blood} ${list.length - 1}\\n") ?? ()\n{\n${lets.join("\n")}\n    let ok: bool = ${test}\n    report__("${t.blood}", ${list.length - 1}, ok)\n}`)
         if (blocks.length >= 25) flush()
       }
@@ -280,19 +288,21 @@ ${chunks.map((_, i) => `        if from <= ${i} { std.sys.Stdio.write_out("# ${i
             run__${i}() }`).join("\n")}
     }
 }`
-  writePackage(out, name, [r.converted.text.replace(/(@derive\([^)]*Eq)\)/g, "$1, Show)"), ...chunks, support].join("\n\n") + "\n", r.converted.exact)
+  writePackage(out, name, [r.converted.text.replace(/(@derive\([^)]*Eq)\)/g, "$1, Show)"), ...chunks, support].join("\n\n") + "\n", r.converted.exact, r.library)
   const build = Bun.spawnSync(["blood", "build", "-o", "app"], { cwd: out })
-  if (build.exitCode !== 0) return { rows, skipped, notes, error: `Blood refuses the converted program:\n${(build.stdout.toString() + build.stderr.toString()).slice(0, 1500)}` }
-  const by = new Map(found.map((t) => [t.blood, t.name])), bad: Array<{ name: string; i: number }> = [], ran = new Map<string, Set<number>>(), lines: string[] = []
+  if (build.exitCode !== 0) return { used, blood, rows, skipped, notes, error: `Blood refuses the converted program:\n${(build.stdout.toString() + build.stderr.toString()).slice(0, 1500)}` }
+  const by = new Map(found.map((t) => [t.blood, t.name])), bad: Array<{ name: string; i: number }> = [], ran = new Map<string, Set<number>>(), halves = new Map<string, number>(), lines: string[] = []
   // a crash ends the process, so the rest starts again behind the group that crashed
   for (let from = 0; from < chunks.length;) {
     const run = Bun.spawnSync(["./app", String(from)], { cwd: out }), part = run.stdout.toString().trim().split("\n")
     lines.push(...part)
     if (run.exitCode === 0) break
     const last = part.findLast((l) => l.startsWith("@ "))?.split(" "), at = Number(part.findLast((l) => l.startsWith("# "))?.slice(2) ?? NaN)
-    if (!last || Number.isNaN(at)) return { rows, skipped, notes, error: `the compared program does not run: ${run.stderr.toString().slice(0, 300)}` }
-    bad.push({ name: by.get(last[1]!)!, i: Number(last[2]) })
-    notes.push(`${by.get(last[1]!)}: Blood stopped, ${run.stderr.toString().trim().split("\n")[0]!.slice(0, 120)}`)
+    if (!last || Number.isNaN(at)) return { used, blood, rows, skipped, notes, error: `the compared program does not run: ${run.stderr.toString().slice(0, 300)}` }
+    const fn = by.get(last[1]!)!, i = Number(last[2]), why = run.stderr.toString().trim().split("\n")[0]!.slice(0, 120)
+    // half an emoji is text in JavaScript, Blood stops there instead of going on with something else
+    if (why.includes("utf8_boundary") && /[\ud800-\udfff]/.test(tested.get(fn)![i]!.shown)) halves.set(fn, (halves.get(fn) ?? 0) + 1)
+    else { bad.push({ name: fn, i }); notes.push(`${fn}: Blood stopped, ${why}`) }
     from = at + 1
   }
   for (const l of lines) {
@@ -302,12 +312,13 @@ ${chunks.map((_, i) => `        if from <= ${i} { std.sys.Stdio.write_out("# ${i
     if (mark === "!") bad.push({ name: n, i: Number(i) })
     ran.set(n, (ran.get(n) ?? new Set()).add(Number(i)))
   }
+  for (const [n, count] of halves) notes.push(`${n}: ${count} inputs cut an emoji in half, Blood stops there`)
   const zeros = (n: string) => lines.filter((l) => l.startsWith("0 ") && by.get(l.split(" ")[1]!) === n).length
   for (const [n, list] of tested) {
     const mine = bad.filter((b) => b.name === n).map((b) => list[b.i]!).sort((a, b) => a.shown.length - b.shown.length)
     const real = mine.filter((x) => !x.extreme)
-    rows.push({ name: n, inputs: ran.get(n)?.size ?? 0, differ: real.length, shortest: real[0]?.shown.slice(0, 300), beyond: mine.length - real.length, zeros: zeros(n) })
+    rows.push({ name: n, takes: found.find((t) => t.name === n)!.params.length, numbers: JSON.stringify(found.find((t) => t.name === n)!.params.map((p) => p.ty)).includes('"slot":0'), inputs: ran.get(n)?.size ?? 0, differ: real.length, shortest: real[0]?.shown.slice(0, 300), beyond: mine.length - real.length, zeros: zeros(n) })
   }
-  return { rows, skipped, notes, error: undefined }
+  return { used, blood, rows, skipped, notes, error: undefined }
 }
 export const passed = (r: Report): boolean => r.error === undefined && r.rows.every((x) => x.differ === 0 && x.inputs > 0)
