@@ -14,6 +14,8 @@ pub struct Program {
     pub services: Vec<Service>
     pub layers: Vec<Layer>
     pub functions: Vec<Function>
+    /// Functions of the program that somebody wrote in Blood.
+    pub written: Vec<Code>
     /// Ids from here on are free.
     pub next: u64
 }
@@ -62,10 +64,16 @@ pub struct Function {
     pub body: Expr
     /// A value with a name, not something to call.
     pub constant: bool
+    /// Other packages may call it.
+    pub public: bool
     /// Functions with the same text here come from one generic function, with `.2` and so on behind
     /// its name. Those that end up with the same types are written once.
     pub generic: Option<str>
 }
+
+/// The signature of a function written in Blood, with the types as they stand there.
+@derive(std.Json, Eq)
+pub struct Code { pub name: str, pub takes: Vec<str>, pub changes: Vec<bool>, pub gives: str, pub needs: Vec<str>, pub fails: Vec<str> }
 
 @derive(std.Json, Eq)
 pub struct Operation { pub name: str, pub params: Vec<Member>, pub result: Type, pub fails: Vec<str> }
@@ -142,6 +150,9 @@ pub enum Kind {
     Index { of: Expr, at: Expr }
 
     Call { name: str, args: Vec<Expr> }
+    /// The body of a function that is written in Blood: the parameters it changes, and what it needs
+    /// besides its services.
+    Elsewhere { changes: Vec<u64>, needs: Vec<str> }
     /// A function of Blood: `.trim` is a method of the first argument, `std.text.join` a path.
     /// It only looks at its arguments and gives a new value.
     Native { path: str, takes: Vec<Type>, gives: Type, args: Vec<Expr> }
@@ -240,9 +251,16 @@ pub struct Converted {
     pub refused: Vec<Refusal>
     pub types: Vec<TypeDecl>
     pub functions: Vec<Signature>
+    pub gaps: Vec<Gap>
+    /// Code that is written but doesn't fit the program any more.
+    pub unfit: Vec<Refusal>
     /// What the fields of the types are called in Blood.
     pub fields: Vec<Renamed>
 }
+
+/// A function that is still to write, and how it has to begin.
+@derive(std.Json, Eq)
+pub struct Gap { pub name: str, pub blood: str, pub head: str }
 
 @derive(std.Json, Eq)
 pub struct Renamed { pub name: str, pub blood: str }

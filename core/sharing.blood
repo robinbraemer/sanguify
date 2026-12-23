@@ -23,6 +23,7 @@ priv struct Origins { made: Map<u64, bool>, elements: Map<u64, str> }
 priv fn Sharing.function(mut s: Sharing, p: Program, w: World, f: Function) {
     let n = Origins { made: Map.new(), elements: Map.new() }
     n.collect(f.body)
+    if f.body.kind is .Elsewhere { changes: ids, .. } { for x in f.params { if ids.contains(x.id) { for k in kinds(p, w, x.ty) { let _ = s.changing.insert(k.clone()) } } } }
     s.changes_of(p, w, n, f.body)
 }
 

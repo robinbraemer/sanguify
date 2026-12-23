@@ -2,6 +2,7 @@
 import ts from "typescript"
 import { Code, isLambda, type Lambda, type Ready } from "./code.ts"
 import type { Expr, Function, Handler, Layer, Operation, Param, Program, Refusal, Service, Type } from "./model.ts"
+import { elsewhere } from "./program.ts"
 import { Unsupported } from "./types.ts"
 
 const S = ts.SyntaxKind, F = ts.TypeFlags
@@ -34,6 +35,11 @@ export class Reader extends Code {
   private copied = new Map<string, string>()
   private reading: Array<{ readonly text: string; readonly name: string }> = []
   private depth = 0
+  /** Functions that are called although their code can't be converted, with the reason. */
+  readonly left = new Map<string, Refusal>()
+  private keeps = false
+  /** Is this a file for others to use, not a program? */
+  private offers = false
   /** The entries of the library the program needs. */
   readonly used = new Set<string>()
   /** The functions of Blood beside those entries. */
@@ -596,7 +602,7 @@ export class Reader extends Code {
         return this.fresh(() => {
           // the declared row counts; parameter names are the implementation's
           const params = at.params.map((q, i) => { const own = f.parameters[i]?.name; const v = this.param(own && ts.isIdentifier(own) ? own.text : `_${q.name}`, q.ty); if (own) this.bind(own, v); return v })
-          return { name: at.name, file: this.nameOf(p.getSourceFile()), line: this.line(p), params, result: at.result, fails: at.fails, needs: [], constant: false, generic: null, body: this.body(f, r) }
+          return { name: at.name, file: this.nameOf(p.getSourceFile()), line: this.line(p), params, result: at.result, fails: at.fails, needs: [], constant: false, public: false, generic: null, body: this.body(f, r) }
         })
       })
       this.layers.set(d, { name, service, operations })
@@ -646,10 +652,10 @@ export class Reader extends Code {
   }
   private functionOf(d: ts.FunctionDeclaration | ts.VariableDeclaration, name: string): Function {
     const init = ts.isVariableDeclaration(d) ? this.strip(d.initializer!) : undefined, wrapped = this.effectFn(init)
-    const n = ts.isFunctionDeclaration(d) ? d : wrapped ?? init!, at = { name, file: this.nameOf(d.getSourceFile()), line: this.line(d), generic: null }
+    const n = ts.isFunctionDeclaration(d) ? d : wrapped ?? init!, at = { name, file: this.nameOf(d.getSourceFile()), line: this.line(d), generic: null, public: this.offers && d.getSourceFile() === this.files[0] && (ts.getCombinedModifierFlags(d) & ts.ModifierFlags.Export) !== 0 }
     if (!ts.isArrowFunction(n) && !ts.isFunctionExpression(n) && !ts.isFunctionDeclaration(n)) {
       const t = this.t(d.name!), effect = this.isEffect(n), row = this.row(t, n)
-      return { ...at, params: [], ...row, constant: !effect, body: effect ? this.whole(n) : this.value(n, t) }
+      return { ...at, params: [], ...row, constant: !effect, body: this.orLeft(name, d, row.result, () => effect ? this.whole(n) : this.value(n, t)) }
     }
     if (n.typeParameters && this.bound.size === 0) return this.no(n, "generic function")
     if ((n.asteriskToken && !wrapped) || n.modifiers?.some((m) => m.kind === S.AsyncKeyword)) return this.no(n, "async or generator function")
@@ -661,8 +667,18 @@ export class Reader extends Code {
       this.bind(p.name, v)
       return v
     })
-    return { ...at, params, ...row, constant: false, body: this.body(n, r) }
+    return { ...at, params, ...row, constant: false, body: this.orLeft(name, d, row.result, () => this.body(n, r)) }
   }
+  /** The code of a function, or its place if somebody else has to write it. */
+  private orLeft(name: string, d: ts.Node, ty: Type, read: () => Expr): Expr {
+    if (!this.keeps || this.bound.size > 0) return read()
+    try { return read() } catch (e) {
+      if (!(e instanceof Unsupported)) throw e
+      this.left.set(name, this.refusal(e, name))
+      return elsewhere(this.next(), this.line(d), ty)
+    }
+  }
+  private refusal({ at, line, why, missing }: Unsupported, within: string): Refusal { return { file: this.nameOf(at), line, why, within, ...(missing ? { missing } : {}) } }
   /** The type of a parameter that is an effect or a function. */
   private code(t0: ts.Type, p: ts.Node): Type {
     const t = this.actual(t0), s = t.getCallSignatures()
@@ -714,19 +730,22 @@ export class Reader extends Code {
 
   /**
    * Everything the last step of `file` reaches, and with `all` every function that stands on its own.
-   * What can't be read is refused by itself, together with whatever calls it.
+   * What can't be read is refused by itself, together with whatever calls it. With `leaves` only the code
+   * of a function is missing then, and its callers go on.
    */
-  read(file: ts.SourceFile, name: string, native: boolean, all: boolean): { program: Program; refused: Refusal[]; layerOf: Map<string, string> } {
+  read(file: ts.SourceFile, name: string, native: boolean, all: boolean, leaves = false): { program: Program; refused: Refusal[]; layerOf: Map<string, string> } {
+    this.keeps = leaves
     const refused = new Map<string, Refusal>(), layerOf = new Map<string, string>()
     const guard = <A>(within: string, f: () => A): A | undefined => {
       try { return f() } catch (e) {
         if (!(e instanceof Unsupported)) throw e
-        const { line, why, missing } = e, file = this.nameOf(e.at)
-        refused.set(`${file}:${line}:${why}:${all ? within : ""}`, { file, line, why, within, ...(missing ? { missing } : {}) })
+        const r = this.refusal(e, within)
+        refused.set(`${r.file}:${r.line}:${r.why}:${all ? within : ""}`, r)
         return undefined
       }
     }
     const last = file.statements.filter((s) => ts.isExpressionStatement(s))
+    this.offers = last.length === 0 && !all
     // importing a file runs what it does by itself
     if (!all) for (const f of this.files) for (const s of f === file || this.shared(f) ? [] : f.statements) if (ts.isExpressionStatement(s)) guard("main", () => this.no(s, "top-level statement in an imported file"))
     const main = last.length > 0 && !all ? guard("main", () => this.main(file, last)) : undefined
@@ -740,24 +759,31 @@ export class Reader extends Code {
       if (parts) guard(id, () => { this.layer(d as ts.VariableDeclaration, init, parts); layerOf.set((this.layers.get(d) as Layer).service, id) })
       else if (ts.isFunctionDeclaration(d) || init && (isLambda(init) || this.effectFn(init))) guard(id, () => this.need(d, d))
     }
+    // whoever writes a function gets what its original uses
+    for (const n of this.left.keys()) for (const d of this.reached(undefined, [this.nodes.get(n)!])) if (this.isFunctionOf(d)) guard(n, () => this.need(d, d))
     const place = (d: ts.Node) => this.files.indexOf(d.getSourceFile())
     const order = [...[...this.functions].flatMap(([d, f]) => typeof f === "object" && !(f instanceof Unsupported) ? [{ d, f }] : []), ...this.copies].sort((a, b) => place(a.d) - place(b.d) || a.d.pos - b.d.pos).map((x) => x.f)
     const program: Program = {
       name, native, types: [...this.decls.values()], services: [...this.services.values()], layers: [...this.layers.values()].flatMap((l) => typeof l === "string" ? [] : [l]),
-      functions: main ? [...order, main] : order, next: this.next()
+      functions: main ? [...order, main] : order, written: [], next: this.next()
     }
-    return { program: complete(program), refused: [...refused.values()], layerOf }
+    return { program, refused: [...refused.values()], layerOf }
   }
   /** The functions of the program that were read, by their names in the model. */
   get nodes(): ReadonlyMap<string, ts.FunctionDeclaration | ts.VariableDeclaration> {
     return new Map([...this.functions].flatMap(([d, f]) => typeof f === "object" && !(f instanceof Unsupported) ? [[f.name, d as ts.FunctionDeclaration | ts.VariableDeclaration] as const] : []))
   }
-  /** The declarations of `file` that something in `from` leads to. */
-  private reached(file: ts.SourceFile, from: ReadonlyArray<ts.Node>): Set<ts.Node> {
+  private isFunctionOf(d: ts.Node): d is ts.FunctionDeclaration | ts.VariableDeclaration {
+    if (this.shared(d.getSourceFile()) || !(ts.isFunctionDeclaration(d) || ts.isVariableDeclaration(d) && !!d.initializer && ts.isIdentifier(d.name) && ts.isVariableStatement(d.parent.parent))) return false
+    const init = ts.isVariableDeclaration(d) ? this.strip(d.initializer!) : undefined
+    return ts.isSourceFile(init ? d.parent.parent.parent : d.parent) && this.typeParameters(d).length === 0 && (!init || !this.layerParts(init))
+  }
+  /** The declarations of `file`, or of the whole program, that something in `from` leads to. */
+  private reached(file: ts.SourceFile | undefined, from: ReadonlyArray<ts.Node>): Set<ts.Node> {
     const found = new Set<ts.Node>()
     const visit = (n: ts.Node): void => {
       const d = ts.isIdentifier(n) ? this.sym(n)?.valueDeclaration : undefined
-      if (d && d.getSourceFile() === file && !found.has(d)) { found.add(d); visit(d) }
+      if (d && (file ? d.getSourceFile() === file : this.inFiles(d)) && !found.has(d)) { found.add(d); visit(d) }
       ts.forEachChild(n, visit)
     }
     from.forEach(visit)
@@ -774,50 +800,7 @@ export class Reader extends Code {
         for (const e of this.errors(this.args3(this.t(a), a)[1], a)) fails.add(e.name)
         return this.run(a)
       })
-      return { name: "main", file: this.nameOf(file), line: this.line(last[0]!), params: [], result: "Unit", fails: [...fails].sort(), needs: [], constant: false, generic: null, body: this.block(file, [...steps, this.unit(last[0]!)]) }
+      return { name: "main", file: this.nameOf(file), line: this.line(last[0]!), params: [], result: "Unit", fails: [...fails].sort(), needs: [], constant: false, public: true, generic: null, body: this.block(file, [...steps, this.unit(last[0]!)]) }
     })
   }
-}
-
-/** The lines on which a piece of the model calls a function. */
-export const callsOf = (v: unknown, name: string, line = 0): ReadonlyArray<number> => {
-  if (typeof v !== "object" || v === null) return []
-  const x = v as { line?: number; Call?: { name: string } }, at = typeof x.line === "number" ? x.line : line
-  return [...(x.Call?.name === name ? [at] : []), ...Object.values(v).flatMap((y) => callsOf(y, name, at))]
-}
-
-/** What a piece of the model mentions. */
-const mentions = (v: unknown, see: (kind: "call" | "layer" | "type" | "service", name: string) => void): void => {
-  if (Array.isArray(v)) return v.forEach((x) => mentions(x, see))
-  if (typeof v !== "object" || v === null) return
-  for (const [k, x] of Object.entries(v)) {
-    const y = x as { name?: string; service?: string; layers?: string[] }
-    if (k === "Call") see("call", y.name!)
-    if (k === "Named") see("type", y.name!.split(".")[0]!)
-    if (k === "Operation") see("service", y.service!)
-    if (k === "Provide") y.layers!.forEach((l) => see("layer", l))
-    if ((k === "fails" || k === "errors") && Array.isArray(x)) x.forEach((e: string) => see("type", e))
-    if (k === "needs" && Array.isArray(x)) x.forEach((e: string) => see("service", e))
-    mentions(x, see)
-  }
-}
-/** The program without functions that call something that isn't there, and without types nobody uses. */
-export const complete = (p: Program): Program => {
-  let functions = p.functions, layers = p.layers
-  for (;;) {
-    const names = new Set(functions.map((f) => f.name)), given = new Set(layers.map((l) => l.name))
-    const whole = (x: unknown) => { let ok = true; mentions(x, (k, n) => { if (k === "call" && !names.has(n) || k === "layer" && !given.has(n)) ok = false }); return ok }
-    const f = functions.filter(whole), l = layers.filter(whole)
-    if (f.length === functions.length && l.length === layers.length) break
-    functions = f; layers = l
-  }
-  const types = new Set<string>(), services = new Set<string>(layers.map((l) => l.service)), see = (v: unknown): void => mentions(v, (k, n) => {
-    if (k === "service") services.add(n)
-    if (k !== "type" || types.has(n)) return
-    types.add(n)
-    see(p.types.find((t) => t.name === n))
-  })
-  see(functions); see(layers)
-  for (const s of p.services) if (services.has(s.name)) see(s)
-  return { ...p, functions, layers, types: p.types.filter((t) => types.has(t.name)), services: p.services.filter((s) => services.has(s.name)) }
 }

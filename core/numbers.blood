@@ -13,6 +13,7 @@ pub struct Numbers {
 
 pub fn Numbers.decide(p: Program, w: World) -> Numbers {
     let n = Numbers { parent: [i for i in 0..p.next], float: [i == 1 for i in 0..p.next], moves: [] }
+    for f in p.functions { if f.body.kind is .Elsewhere { .. } { n.of_code(p, f) } }
     for f in p.functions { of_function(p, w, f, mut n) }
     for l in p.layers {
         for f in l.operations {
@@ -52,7 +53,7 @@ priv fn Numbers.mark(mut n: Numbers, slot: u64) {
 /// Is a value of this type a float?
 pub fn Numbers.float_type(n: Numbers, t: Type) -> bool { t is .Number(slot) && n.is_float(slot) }
 
-priv fn Numbers.mark_type(mut n: Numbers, t: Type) { if t is .Number(slot) { n.mark(slot) } }
+pub fn Numbers.mark_type(mut n: Numbers, t: Type) { if t is .Number(slot) { n.mark(slot) } }
 
 /// Both are one place.
 priv fn Numbers.same(mut n: Numbers, a: Type, b: Type) {

@@ -6,6 +6,7 @@ import * as path from "node:path"
 import ts from "typescript"
 import type { Signature, Type, TypeDecl } from "./model.ts"
 import { convert, packageName, type Result, writePackage } from "./package.ts"
+import { functionsOf } from "./gaps.ts"
 import { type Answer, decode, encode } from "./oracle.ts"
 
 interface Case { readonly shown: string; readonly extreme: boolean }
@@ -25,7 +26,7 @@ const STRINGS = ["", "a", "abc", " ", "ä", "ß", "😀", "e\u0301", "a\nb", "$x
 /** A type in both languages: the original says which values there are, the converted one how they are written. */
 interface Slot { readonly t: ts.Type; readonly ty: Type }
 interface Column extends Slot { readonly changes: boolean }
-interface Target { readonly name: string; readonly at: ts.Node & { readonly name?: ts.Node }; readonly blood: string; readonly params: ReadonlyArray<Column>; readonly result: Slot; readonly effect: boolean; readonly errors: ReadonlyArray<{ readonly name: string; readonly type: ts.Type }>; readonly signature: Signature }
+interface Target { readonly name: string; readonly at: ts.Node & { readonly name?: ts.Node }; /** Not a function in the original. */ readonly value: boolean; readonly blood: string; readonly params: ReadonlyArray<Column>; readonly result: Slot; readonly effect: boolean; readonly errors: ReadonlyArray<{ readonly name: string; readonly type: ts.Type }>; readonly signature: Signature }
 
 /** Makes inputs for the functions of a program and writes them as Blood. */
 class Inputs {
@@ -135,15 +136,16 @@ class Inputs {
 
   // ---- targets
 
-  targets(): Target[] {
+  /** With the functions somebody wrote in Blood, by their names there. */
+  targets(byHand: ReadonlySet<string>): Target[] {
     return this.r.converted.functions.flatMap((signature): Target[] => {
       const name = signature.name, d = this.r.reader.nodes.get(name)!, top = d && (ts.isFunctionDeclaration(d) ? d.parent : d.parent.parent.parent)
       if (!top || !ts.isSourceFile(top)) return [] // generic, or a function inside another one
-      const s = d && this.types.checker.getTypeAtLocation(d.name!).getCallSignatures()[0]
-      if (!s || s.typeParameters) return [] // a constant
-      const r = s.getReturnType(), effect = this.types.kind(r) === "Effect", [A, E] = effect ? this.types.effectArgs(r, d) : [r, undefined]
-      const params = this.types.parameters(s, d).map((p, i) => ({ t: p.type, ...signature.params[i]! }))
-      return [{ name, at: d, blood: signature.blood, params, result: { t: A, ty: signature.result }, effect, errors: E ? this.types.errors(E, d) : [], signature }]
+      const t = this.types.checker.getTypeAtLocation(d.name!), s = t.getCallSignatures()[0]
+      if (s?.typeParameters || !s && this.types.kind(t) !== "Effect" && !byHand.has(signature.blood)) return [] // a plain value
+      const r = s?.getReturnType() ?? t, effect = this.types.kind(r) === "Effect", [A, E] = effect ? this.types.effectArgs(r, d) : [r, undefined]
+      const params = (s ? this.types.parameters(s, d) : []).map((p, i) => ({ t: p.type, ...signature.params[i]! }))
+      return [{ name, at: d, value: !s, blood: signature.blood, params, result: { t: A, ty: signature.result }, effect, errors: E ? this.types.errors(E, d) : [], signature }]
     })
   }
 }
@@ -204,21 +206,24 @@ export interface Row { readonly name: string; readonly takes: number; /** Does i
 export interface Report { readonly used: ReadonlySet<string>; readonly blood: string; readonly rows: ReadonlyArray<Row>; readonly skipped: ReadonlyArray<readonly [string, string]>; readonly notes: ReadonlyArray<string>; readonly error: string | undefined }
 
 /** Compares every function of `file`; the generated test package goes to `dir`. */
-export const compare = async (file: string, dir: string, { cases = 300, seed = 1, native = false, floats = false, library = undefined as string | undefined } = {}): Promise<Report> => {
+export const compare = async (file: string, dir: string, { cases = 300, seed = 1, native = false, floats = false, library = undefined as string | undefined, gaps = undefined as { readonly file: string; readonly name: string } | undefined } = {}): Promise<Report> => {
   const notes: string[] = [], rows: Row[] = []
-  const name = `${packageName(path.basename(file, ".ts"))}_${floats ? "floats" : "compare"}`, out = path.join(dir, name), r = await convert(file, name, { native, all: true, floats, ...(library ? { library } : {}) }), used = r.reader.used, blood = r.converted.text + r.library
-  const inputs = new Inputs(r), found = inputs.targets(), skipped = r.refused.map((x): [string, string] => [x.within || path.basename(file), `${x.file}:${x.line}: ${x.why}`])
+  const name = gaps?.name ?? `${packageName(path.basename(file, ".ts"))}_${floats ? "floats" : "compare"}`, out = path.join(dir, name), r = await convert(file, name, { native, all: true, floats, ...(library ? { library } : {}), ...(gaps ? { written: fs.readFileSync(gaps.file, "utf8") } : {}) }), used = r.reader.used, blood = r.converted.text + r.library
+  const byHand = new Set(gaps ? functionsOf(fs.readFileSync(gaps.file, "utf8")).map((w) => w.name) : [])
+  const inputs = new Inputs(r), found = inputs.targets(byHand), skipped = r.refused.map((x): [string, string] => [x.within || path.basename(file), `${x.file}:${x.line}: ${x.why}`])
   inputs.rand = random(seed)
   fs.mkdirSync(out, { recursive: true })
   // the original runs where it is, with these texts instead of the files
   const texts = Object.fromEntries(r.files.flatMap((f) => {
-    const fns = new Map(found.filter((t) => t.at.getSourceFile() === f).map((t) => [t.name, t.at.name!.getText()])), layers = f === r.source ? [...r.layers.values()] : []
+    const fns = new Map(found.filter((t) => t.at.getSourceFile() === f).map((t) => [t.name, `${t.value ? "() => " : ""}${t.at.name!.getText()}`])), layers = f === r.source ? [...r.layers.values()] : []
     return f === r.source || fns.size + layers.length > 0 ? [[f.fileName, original(f, fns, layers, r.entry)]] : []
   }))
   fs.writeFileSync(path.join(out, "original.json"), JSON.stringify(texts))
   const ts_ = new Original(path.join(out, "original.json"))
   const chunks: string[] = [], tested = new Map<string, Case[]>()
+  if (gaps) fs.copyFileSync(gaps.file, path.join(out, "gaps.blood"))
   for (const t of found) {
+    if (r.waiting.has(t.name)) continue
     if (t.signature.prints) { skipped.push([t.name, "prints instead of returning"]); continue }
     if (t.params.some((p) => typeof p.ty === "object" && "Code" in p.ty)) { skipped.push([t.name, "takes a function or an effect"]); continue }
     try {
@@ -240,7 +245,8 @@ export const compare = async (file: string, dir: string, { cases = 300, seed = 1
           if (a === undefined) { slow++; continue }
           if (a.kind === "defect") { thrown++; continue }
           if (JSON.stringify(a.value).length > 20000) { large++; continue }
-          const value = decode(a.value)
+          const value = decode(a.value), changed = byHand.has(t.blood) ? ps.findIndex((p, i) => !p.changes && JSON.stringify(a.args[i]) !== JSON.stringify(encode(args[i]))) : -1
+          if (changed >= 0) throw new Misfit(`a change to its argument ${changed + 1}, which has to be \`mut\``)
           far ||= beyond(value)
           const error = a.kind === "error" ? value : undefined, after = a.args.map(decode)
           const post = ps.map((p, i) => p.changes ? ` && a${i} == ${inputs.literal(after[i], p)}` : "").join("")
@@ -293,7 +299,7 @@ ${chunks.map((_, i) => `        if from <= ${i} { std.sys.Stdio.write_out("# ${i
             run__${i}() }`).join("\n")}
     }
 }`
-  writePackage(out, name, [r.converted.text.replace(/(@derive\([^)]*Eq)\)/g, "$1, Show)"), ...chunks, support].join("\n\n") + "\n", r.converted.exact, r.library)
+  writePackage(out, name, [r.converted.text.replace(/(@derive\([^)]*Eq)\)/g, "$1, Show)"), ...chunks, support].join("\n\n") + "\n", true, r.converted.exact, r.library)
   const build = Bun.spawnSync(["blood", "build", "-o", "app"], { cwd: out })
   if (build.exitCode !== 0) return { used, blood, rows, skipped, notes, error: `Blood refuses the converted program:\n${(build.stdout.toString() + build.stderr.toString()).slice(0, 1500)}` }
   const by = new Map(found.map((t) => [t.blood, t.name])), bad: Array<{ name: string; i: number }> = [], ran = new Map<string, Set<number>>(), halves = new Map<string, number>(), lines: string[] = []

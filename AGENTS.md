@@ -33,6 +33,7 @@ bun run fuzz --seed 7                 # 60 random functions
 - **A function belongs in the library, not in the converter.** `library/` has a file for each, with its proof, and grows through the people who use transfuse. `CONTRIBUTING.md` has the rules. The converter only gets what entries can't be built from. If an entry can't be written, find the building block that is missing and add that.
 - **What transfuse prints is read by agents.** A refusal says what to do next, so that nobody has to read this repository first.
 - **The original decides what is right.** Compare against TypeScript, never against what the output should probably be.
+- **Written code belongs to whoever wrote it.** Transfuse never changes a function in `gaps.blood`, uses it even if it could convert the original by now, and says so when it no longer fits.
 - **A difference is a missing refusal.** The comparison is the safety net. What it catches has to be converted correctly or refused before it runs.
 - **Refuse what you don't handle.** That includes options and extra arguments: an ignored option is a wrong program. Add the case to `test/refused.ts`.
 - **Extend `test/fuzz.ts`** when a new expression is supported. Fixed examples miss combinations.

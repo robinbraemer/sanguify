@@ -47,6 +47,7 @@ priv fn Uses.owned(mut u: Uses, e: Expr) {
 priv fn Expr.written(e: Expr, mut out: Set<u64>) {
     if changed(e) is .Some(x) && root(x) is .Some(id) { let _ = out.insert(id) }
     if e.kind is .Set { place, .. } && place.kind is .Var(id) { let _ = out.insert(id) }
+    if e.kind is .Elsewhere { changes: ids, .. } { for id in ids { let _ = out.insert(id) } }
     each_child(e, { c => c.written(mut out) })
 }
 

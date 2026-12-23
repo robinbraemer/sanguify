@@ -1,0 +1,72 @@
+/// Functions the adapter could not read. A person or an agent writes them in Blood, in a file of
+/// their own. Their signature decides whether their numbers are integers or floats.
+namespace core
+
+priv fn Program.code_for(p: Program, f: Function) -> Option<Code> {
+    if f.name == "main" || f.generic is .Some(_) { return .None }
+    let name = snake(f.name)
+    for w in p.written { if w.name == name { return .Some(w.clone()) } }
+    .None
+}
+
+/// The program with what the written functions say about themselves. They are used even if the
+/// original can be converted by now.
+pub fn Program.with_code(p: Program) -> Program {
+    let functions: Vec<Function> = []
+    for f in p.functions {
+        if p.code_for(f) is .Some(w) {
+            let changes = [f.params[i].id for i in 0..f.params.len() if i < w.changes.len() && w.changes[i]]
+            let needs = [n.clone() for n in w.needs if !f.needs.contains(n)]
+            functions.push(Function { body: Expr { kind: .Elsewhere { changes: changes, needs: needs }, ..f.body.clone() }, ..f.clone() })
+        } else { functions.push(f.clone()) }
+    }
+    Program { functions: functions, ..p.clone() }
+}
+
+/// Without code a result may be a fraction, which is always right for a number.
+pub fn Numbers.of_code(mut n: Numbers, p: Program, f: Function) {
+    if p.code_for(f) is .Some(w) {
+        for i in 0..std.num.min(f.params.len(), w.takes.len()) { n.claim(f.params[i].ty, w.takes[i]) }
+        n.claim(f.result, w.gives)
+    } else { n.claim_all(f.result) }
+}
+
+/// Floats where this type of Blood has them.
+priv fn Numbers.claim(mut n: Numbers, t: Type, text: str) {
+    match t {
+        .Number(_) => { if text == "f64" { n.claim_all(t) } }
+        .Option(of) => { if text.starts_with("Option<") { n.claim(of, text[7..text.len() - 1]) } }
+        .List(of) => { if text.starts_with("Vec<") { n.claim(of, text[4..text.len() - 1]) } }
+        _ => {}
+    }
+}
+
+priv fn Numbers.claim_all(mut n: Numbers, t: Type) {
+    match t {
+        .Number(_) => { n.mark_type(t) }
+        .Option(of) => { n.claim_all(of) }
+        .List(of) => { n.claim_all(of) }
+        .Tuple(items) => { for x in items { n.claim_all(x) } }
+        _ => {}
+    }
+}
+
+/// `pub fn price(name: str) -> f64`, the way the program calls it.
+priv fn Writer.head(c: Writer, f: Function, next: u64) -> str {
+    let work = c.work(f, f.name, next)
+    let names = Names.of(work.wanted, [x.id for x in f.params], [])
+    let params = ["${if changes(f, x.id) { "mut " } else { "" }}${names.get(x.id)}: ${c.ty(x.ty)}" for x in f.params]
+    let needs = f.needs.clone()
+    if f.body.kind is .Elsewhere { needs: more, .. } { for n in more { needs.push(n.clone()) } }
+    "${if f.public { "pub " } else { "" }}fn ${snake(f.name)}(${std.text.join(params, ", ")})${c.result_text(f.result)}${row("needs", needs)}${row("fails", f.fails)}"
+}
+
+/// Notes what is still to write, and refuses code that doesn't fit the program any more.
+pub fn Writer.gap(c: Writer, f: Function, next: u64, mut out: Converted) {
+    let head = c.head(f, next)
+    if c.p.code_for(f) is .Some(w) {
+        let fits = w.takes.len() == f.params.len() && w.gives == c.ty(f.result) && w.fails.len() == f.fails.len() && f.fails.all({ x => w.fails.contains(x) }) && f.needs.all({ x => w.needs.contains(x) })
+        if fits { for i in 0..f.params.len() { if w.takes[i] != c.ty(f.params[i].ty) { fits = false } } }
+        if !fits { out.unfit.push(Refusal { file: f.file.clone(), line: f.line, why: "${w.name} in gaps.blood doesn't fit the program, which needs `$head`", within: f.name.clone() }) }
+    } else { out.gaps.push(Gap { name: f.name.clone(), blood: snake(f.name), head: head }) }
+}

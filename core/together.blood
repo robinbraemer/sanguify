@@ -118,6 +118,7 @@ priv fn facts(p: Program, w: World, e: Expr, mut at: Path) -> Facts {
     match e.kind {
         .Print { text } => Facts { prints: true, ..facts(p, w, text, mut at) },
         .Sleep { milliseconds } => facts(p, w, milliseconds, mut at).then(Facts { waits: true, surely: true }),
+        .Elsewhere { needs, .. } => if needs.len() > 0 { Facts { prints: true, changes: true, unknown: true, waits: true, ends: true, endless: true } } else { Facts {} },
         .Run { .. } => Facts { prints: true, changes: true, unknown: true, waits: true, ends: true, endless: true },
         .Call { name, args } => {
             let r = in_order(p, w, e, mut at)

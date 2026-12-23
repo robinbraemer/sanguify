@@ -30,7 +30,7 @@ bunx github:robinbraemer/transfuse app.ts
 
 **Move once.** Convert your project, let your agent finish the rest, and carry on in Blood. The code is yours to edit.
 
-**Follow the original.** Somebody else maintains the project and you want it native. Convert it, and convert it again whenever it changes. Keep your own additions next to the generated code.
+**Follow the original.** Somebody else maintains the project and you want it native. Convert it, and convert it again whenever it changes. What your agent wrote stays in a file of its own and is compared again each time.
 
 ## You keep code you can read
 
@@ -64,8 +64,29 @@ Services, layers and typed errors stay what they were. There is no JavaScript en
 ## Why not let an agent rewrite it?
 
 - **It's proven, not promised.** Transfuse runs your functions as TypeScript and as Blood on the same inputs: first the nasty ones like `-0`, `NaN`, empty lists and emoji, then random ones. If a result differs, you get the shortest input that shows it.
-- **It never guesses.** Code without an exact counterpart is refused with the file, the line and the reason. That is where your agent takes over.
+- **It never guesses.** Code without an exact counterpart is left out, with the file, the line and the reason. That is where your agent takes over.
 - **It costs no tokens** and gives the same result every time.
+
+## Your agent only writes what is left
+
+A function transfuse can't convert doesn't stop the others. It goes to `gaps.blood`, with the signature the rest of the program expects:
+
+```blood
+// app.ts:2
+// Not converted: destructuring
+//
+//     export const half = (n: number): number => { const { x } = { x: twice(n) }; return x / 4 }
+pub fn half(n: i64) -> f64 requires false { half(n) }
+```
+
+Your agent writes the code and runs the same command again. Transfuse keeps it and compares it with the original like everything else:
+
+```
+  2 functions converted to transfused/app/main.blood, 1 written by hand in gaps.blood
+  2 of 3 functions differ from your TypeScript:
+    half(2 should give 1)
+    third(2 should give 2)
+```
 
 ## It learns from everyone who uses it
 
@@ -113,7 +134,7 @@ Only the adapter knows your language. Everything else is shared, so a new langua
 
 ## What works today
 
-Transfuse is young. It converts programs that live in one file and use Effect 4. It lists everything it refuses at once, but one refused place still stops the whole program.
+Transfuse is young. It converts programs that use Effect 4, and files with functions for others. Expect your agent to write a good part of a real project itself.
 
 | | Works | Refused for now |
 |---|---|---|
@@ -124,7 +145,7 @@ Transfuse is young. It converts programs that live in one file and use Effect 4.
 | State | `Ref`, local variables, arrays | `Map`, mutable globals, changing an object that has a second name |
 | Language | functions, also generic ones and as arguments, records, tagged unions, optional fields, `Option` | functions kept in a variable or a record, classes with methods, destructuring, `async` |
 | Functions | what is in the [library](library), and what you add | |
-| Modules | one file | your other files, npm packages |
+| Modules | your files, also those of other packages in a workspace | npm packages |
 
 Three things to know:
 
@@ -136,7 +157,7 @@ Three things to know:
 
 Every new language asks for the same thing: rewrite what you already have. Transfuse should make that step disappear, from any language to Blood.
 
-1. **Effect TypeScript.** Whole projects with many files, then npm packages, so that an Effect library can be used from Blood.
+1. **Effect TypeScript.** Whole projects, then npm packages, so that an Effect library can be used from Blood.
 2. **TypeScript** without Effect.
 3. **Kotlin, Java, Go** and others.
 

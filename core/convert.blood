@@ -4,12 +4,13 @@ namespace core
 const STDIO: str = "std.sys.Stdio"
 const TASKS: str = "std.tasks.Tasks"
 
-pub fn convert(p: Program) -> Converted {
+pub fn convert(given: Program) -> Converted {
+    let p = given.with_code()
     let w = World.of(p)
     let c = Writer { p: p.clone(), n: Numbers.decide(p, w), s: Sharing.of(p, w), names: Map.new(), inline: inlined(p, w), w: w }
     c.names = c.all_names()
     let extras = Extras.of(c)
-    let out = Converted { text: "namespace ${p.name}\n", exact: false, refused: [], types: [c.decl(d) for d in p.types], functions: [], fields: [] }
+    let out = Converted { text: "namespace ${p.name}\n", exact: false, refused: [], types: [c.decl(d) for d in p.types], functions: [], gaps: [], unfit: [], fields: [] }
     for d in p.types { for x in d.cases { for m in x.fields { out.fields.push(Renamed { name: m.name.clone(), blood: snake(m.name) }) } } }
     // where a function starts to number its own variables
     let next = p.next
@@ -27,7 +28,7 @@ pub fn convert(p: Program) -> Converted {
     for f in p.functions {
         if !written.insert((c.names.lookup(f.name) ?? f.name).clone()) { continue }
         let needs = extras.of_function(f)
-        out.text.push("\n${c.function_text(f, f.name, 0, f.name == "main", forks, needs, next, mut out)}")
+        if f.body.kind is .Elsewhere { .. } { c.gap(f, next, mut out) } else { out.text.push("\n${c.function_text(f, f.name, 0, f.name == "main", forks, needs, next, mut out)}") }
         out.functions.push(Signature {
             name: f.name.clone(), blood: c.names.lookup(f.name) ?? "",
             params: [Argument { ty: c.settled(x.ty), changes: changes(f, x.id) } for x in f.params], result: c.settled(f.result),
@@ -42,7 +43,14 @@ priv fn Writer.all_names(c: Writer) -> Map<str, str> {
     let used: Set<str> = Set.new()
     let out: Map<str, str> = Map.new()
     let copies: Map<str, str> = Map.new()
+    // code that is written already keeps its name
+    for x in c.p.written { let _ = used.insert(x.name.clone()) }
+    for f in c.p.functions { if f.body.kind is .Elsewhere { .. } { let _ = used.insert(snake(f.name)) } }
     for f in c.p.functions {
+        if f.body.kind is .Elsewhere { .. } {
+            out.insert(f.name.clone(), snake(f.name))
+            continue
+        }
         let key = ""
         if f.generic is .Some(of) {
             key = "$of(${std.text.join([c.ty(x.ty) for x in f.params], ", ")}) -> ${c.ty(f.result)}"
@@ -75,7 +83,7 @@ pub fn is_literal(e: Expr) -> bool {
 }
 
 /// `needs { A, B }`, or nothing.
-priv fn row(word: str, names: Vec<str>) -> str { if names.len() == 0 { "" } else { " $word { ${std.text.join(names, ", ")} }" } }
+pub fn row(word: str, names: Vec<str>) -> str { if names.len() == 0 { "" } else { " $word { ${std.text.join(names, ", ")} }" } }
 
 // ---------------------------------------------------------------- types
 
@@ -126,7 +134,7 @@ priv fn Writer.service_text(c: Writer, s: Service) -> str {
     out
 }
 
-priv fn Writer.result_text(c: Writer, t: Type) -> str { if t is .Unit || t is .Never { "" } else { " -> ${c.ty(t)}" } }
+pub fn Writer.result_text(c: Writer, t: Type) -> str { if t is .Unit || t is .Never { "" } else { " -> ${c.ty(t)}" } }
 
 // ---------------------------------------------------------------- functions
 
@@ -153,8 +161,8 @@ priv fn Writer.function_text(c: Writer, f: Function, within: str, depth: u64, ma
     let page = Page { names: Names.of(work.wanted, [x.id for x in f.params], steps) }
     let params = ["${if changes(f, x.id) { "mut " } else { "" }}${page.names.get(x.id)}: ${c.ty(x.ty)}" for x in f.params]
     let name = if depth > 0 { snake(f.name) } else { c.names.lookup(f.name) ?? "" }
-    if f.constant && is_literal(f.body) { return "const $name: ${c.ty(f.result)} = ${page.lines(steps, 0)}" }
-    let head = "${indent(depth)}${if main { "pub " } else { "" }}fn $name(${std.text.join(params, ", ")})${c.result_text(f.result)}${row("needs", grants)}${row("fails", f.fails)}"
+    if f.constant && is_literal(f.body) { return "${if f.public { "pub " } else { "" }}const $name: ${c.ty(f.result)} = ${page.lines(steps, 0)}" }
+    let head = "${indent(depth)}${if main || f.public { "pub " } else { "" }}fn $name(${std.text.join(params, ", ")})${c.result_text(f.result)}${row("needs", grants)}${row("fails", f.fails)}"
     if depth == 0 && c.inline.contains(f.name) { head = "@inline\n$head" }
     if page.line(steps) is .Some(line) && head.len() + line.len() < 100 { return "$head $line\n" }
     "$head {\n${page.lines(steps, depth + 1)}${indent(depth)}}\n"
@@ -196,6 +204,7 @@ priv fn Extras.used(x: Extras, e: Expr) -> Set<str> {
 priv fn Extras.collect(x: Extras, e: Expr, mut out: Set<str>) {
     match e.kind {
         .Print(_) => { let _ = out.insert(STDIO.clone()) }
+        .Elsewhere { needs, .. } => { for n in needs { let _ = out.insert(n.clone()) } }
         .Sleep(_) | .Together(_) | .EachTogether { .. } | .Race { .. } => { let _ = out.insert(TASKS.clone()) }
         .Call { name, .. } => { for n in (x.functions.lookup(name) ?? Set.new()).items() { let _ = out.insert(n.clone()) } }
         .Provide { layers, .. } => { for l in layers { for n in (x.layers.lookup(l) ?? Set.new()).items() { let _ = out.insert(n.clone()) } } }

@@ -2,13 +2,25 @@
 import * as fs from "node:fs"
 import * as path from "node:path"
 import { OWN, SHIPPED } from "./library.ts"
+import type { Gap } from "./gaps.ts"
 import type { Refusal } from "./model.ts"
 
 const HOME = path.join(import.meta.dir, "..")
 const repository = (JSON.parse(fs.readFileSync(path.join(HOME, "package.json"), "utf8")) as { repository: string }).repository.replace("github:", "")
 
+/** What to do about the functions that nobody has written yet. */
+export const left = (gaps: ReadonlyArray<Gap>, file: string): string => `
+  ${gaps.length === 1 ? "1 function is" : `${gaps.length} functions are`} left for you in ${file}:
+
+${gaps.map((g) => `    ${g.blood}  ${g.file}:${g.line}: ${g.why}`).join("\n")}
+
+Each has the original above it and stops the program until it is written. Replace \`requires false { .. }\` with
+Blood code that does the same, then run this command again. It keeps what you wrote and compares it with
+the original like everything else. A number that is never a fraction may be i64 instead of f64, and a
+parameter the function changes needs \`mut\`. \`blood guide\` explains the language.`
+
 /** Instructions for the reader of the refusals, who is most likely an agent. */
-export const advice = (refused: ReadonlyArray<Refusal>): string => {
+export const advice = (refused: ReadonlyArray<Pick<Refusal, "missing">>): string => {
   const uses = new Map<string, number>()
   for (const r of refused) if (r.missing) uses.set(r.missing, (uses.get(r.missing) ?? 0) + 1)
   if (uses.size === 0) return ""

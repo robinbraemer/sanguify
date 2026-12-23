@@ -97,7 +97,7 @@ pub fn Pattern.bound(p: Pattern) -> Option<Param> {
 /// The direct children in the order they run.
 pub fn each_child(e: Expr, f: |Expr| -> ()) {
     match e.kind {
-        .Unit => {}
+        .Unit | .Elsewhere { .. } => {}
         .Bool { .. } => {}
         .Number { .. } => {}
         .Text { .. } => {}

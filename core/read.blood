@@ -31,6 +31,7 @@ impl std.Json for Kind {
             "Part" => .Part { of: field(bytes, mut at, "of")?, at: field(bytes, mut at, "at")? },
             "Index" => .Index { of: field(bytes, mut at, "of")?, at: field(bytes, mut at, "at")? },
             "Call" => .Call { name: field(bytes, mut at, "name")?, args: field(bytes, mut at, "args")? },
+            "Elsewhere" => .Elsewhere { changes: field(bytes, mut at, "changes")?, needs: field(bytes, mut at, "needs")? },
             "Native" => .Native { path: field(bytes, mut at, "path")?, takes: field(bytes, mut at, "takes")?, gives: field(bytes, mut at, "gives")?, args: field(bytes, mut at, "args")? },
             "Run" => .Run { id: field(bytes, mut at, "id")?, args: field(bytes, mut at, "args")? },
             "Lambda" => .Lambda { params: field(bytes, mut at, "params")?, body: field(bytes, mut at, "body")? },

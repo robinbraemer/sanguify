@@ -15,15 +15,19 @@ export interface TypeDecl { readonly name: string; readonly union: boolean; read
 export interface Param { readonly id: number; readonly name: string; readonly ty: Type }
 export interface Function {
   readonly name: string; readonly file: string; readonly line: number; readonly params: ReadonlyArray<Param>; readonly result: Type
-  readonly fails: ReadonlyArray<string>; readonly needs: ReadonlyArray<string>; readonly body: Expr; readonly constant: boolean; readonly generic: string | null
+  readonly fails: ReadonlyArray<string>; readonly needs: ReadonlyArray<string>; readonly body: Expr; readonly constant: boolean; readonly public: boolean; readonly generic: string | null
 }
 export interface Operation { readonly name: string; readonly params: ReadonlyArray<Member>; readonly result: Type; readonly fails: ReadonlyArray<string> }
 export interface Service { readonly name: string; readonly operations: ReadonlyArray<Operation> }
 export interface Layer { readonly name: string; readonly service: string; readonly operations: ReadonlyArray<Function> }
 export interface Program {
   readonly name: string; readonly native: boolean; readonly types: ReadonlyArray<TypeDecl>; readonly services: ReadonlyArray<Service>
-  readonly layers: ReadonlyArray<Layer>; readonly functions: ReadonlyArray<Function>; readonly next: number
+  readonly layers: ReadonlyArray<Layer>; readonly functions: ReadonlyArray<Function>
+  /** Functions of the program that somebody wrote in Blood. */
+  readonly written: ReadonlyArray<Written>; readonly next: number
 }
+/** The signature of a function written in Blood, with the types as they stand there. */
+export interface Written { readonly name: string; readonly takes: ReadonlyArray<string>; readonly changes: ReadonlyArray<boolean>; readonly gives: string; readonly needs: ReadonlyArray<string>; readonly fails: ReadonlyArray<string> }
 
 export interface Expr { readonly id: number; readonly line: number; readonly ty: Type; readonly kind: Kind }
 export interface Given { readonly name: string; readonly value: Expr }
@@ -36,7 +40,7 @@ export type MathOp = "Floor" | "Ceil" | "Trunc" | "Round" | "Sqrt" | "Abs" | "Ma
 interface Kinds {
   Bool: { value: boolean }; Number: { text: string }; Text: { value: string }; Join: { parts: ReadonlyArray<Expr> }
   Var: { id: number }; Field: { of: Expr; name: string }; Part: { of: Expr; at: number }; Index: { of: Expr; at: Expr }
-  Call: { name: string; args: ReadonlyArray<Expr> }; Native: { path: string; takes: ReadonlyArray<Type>; gives: Type; args: ReadonlyArray<Expr> }; Run: { id: number; args: ReadonlyArray<Expr> }; Lambda: { params: ReadonlyArray<Param>; body: Expr }; Operation: { service: string; name: string; args: ReadonlyArray<Expr> }
+  Call: { name: string; args: ReadonlyArray<Expr> }; Elsewhere: { changes: ReadonlyArray<number>; needs: ReadonlyArray<string> }; Native: { path: string; takes: ReadonlyArray<Type>; gives: Type; args: ReadonlyArray<Expr> }; Run: { id: number; args: ReadonlyArray<Expr> }; Lambda: { params: ReadonlyArray<Param>; body: Expr }; Operation: { service: string; name: string; args: ReadonlyArray<Expr> }
   Not: { of: Expr }; Negate: { of: Expr }; Binary: { op: Op; left: Expr; right: Expr }; Math: { op: MathOp; args: ReadonlyArray<Expr> }
   Record: { name: string; fields: ReadonlyArray<Given>; base: Expr | null }; Case: { name: string; fields: ReadonlyArray<Given> }
   List: { items: ReadonlyArray<{ readonly spread: boolean; readonly value: Expr }> }; Tuple: { items: ReadonlyArray<Expr> }
@@ -63,6 +67,10 @@ export interface Signature {
 export interface Converted {
   readonly text: string; readonly exact: boolean; readonly refused: ReadonlyArray<Refusal>
   readonly types: ReadonlyArray<TypeDecl>; readonly functions: ReadonlyArray<Signature>
+  /** Functions that are still to write, and how they have to begin. */
+  /** Functions written in Blood that don't fit the program any more. */
+  readonly unfit: ReadonlyArray<Refusal>
+  readonly gaps: ReadonlyArray<{ readonly name: string; readonly blood: string; readonly head: string }>
   /** What the fields of the types are called in Blood. */
   readonly fields: ReadonlyArray<{ readonly name: string; readonly blood: string }>
 }

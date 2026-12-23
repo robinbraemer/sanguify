@@ -4,8 +4,10 @@ import * as fs from "node:fs"
 import * as path from "node:path"
 import { compare, type Report } from "./compare.ts"
 import { OWN } from "./library.ts"
-import { advice } from "./advice.ts"
-import { convert, packageName, writePackage } from "./package.ts"
+import { advice, left } from "./advice.ts"
+import { addGaps, functionsOf, snake } from "./gaps.ts"
+import { convert, packageName, runs, writePackage } from "./package.ts"
+import type { Refusal } from "./model.ts"
 import { prove } from "./prove.ts"
 
 const USAGE = `transfuse PROGRAM.ts [OUT_DIR]
@@ -31,11 +33,15 @@ const measure = (cmd: string[]) => Effect.sync((): Run => Array.from({ length: 3
 }).reduce((a, b) => b.ms < a.ms ? b : a))
 
 const time = (ms: number): string => ms < 995 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(2)} s`
+const many = (n: number): string => `${n} ${n === 1 ? "function" : "functions"}`
 const row = (name: string, r: Run, needs: string): string => `  ${name.padEnd(8)}${time(r.ms).padStart(8)}${`${Math.round(r.mb)} MB`.padStart(9)}   ${needs}`
+
+const list = (refused: ReadonlyArray<Refusal>, before = ""): string => [...refused].sort((a, b) => a.line - b.line).map((r) => `${before}${r.file}:${r.line}: ${r.why}`).join("\n")
 
 const checks = (r: Report): { ok: boolean; text: string } => {
   const bad = r.rows.filter((x) => x.differ > 0), total = r.rows.reduce((n, x) => n + x.inputs, 0)
   if (r.error) return { ok: false, text: `  The check itself failed: ${r.error}` }
+  if (r.rows.length === 0) return { ok: true, text: "" }
   if (bad.length === 0) return { ok: true, text: `  ${total.toLocaleString("en-US")} checks against your TypeScript: all identical` }
   return { ok: false, text: `  ${bad.length} of ${r.rows.length} functions differ from your TypeScript:\n${bad.map((x) => `    ${x.name}(${x.shortest})`).join("\n")}` }
 }
@@ -69,29 +75,44 @@ const main = Effect.gen(function* () {
 
   if (!fs.existsSync(file)) return yield* new Refused({ text: `${input} does not exist` })
   yield* needsBlood
-  const { converted, refused, library } = yield* Effect.tryPromise({ try: () => convert(file, name, { native }), catch: (e) => new Refused({ text: `Please report this: ${e instanceof Error ? e.message : String(e)}` }) })
-  if (refused.length > 0) return yield* new Refused({ text: [...refused].sort((a, b) => a.line - b.line).map((r) => `${r.file}:${r.line}: ${r.why}`).join("\n") + advice(refused) })
-  yield* Effect.sync(() => writePackage(out, name, converted.text, converted.exact, library))
-  const count = converted.functions.filter((f) => f.name !== "main").length
-  console.log(`\n  ${count} ${count === 1 ? "function" : "functions"} converted to ${path.join(out, "main.blood")}`)
-  if (args.includes("--no-check")) return
+  const own = path.join(out, "gaps.blood"), written = fs.existsSync(own) ? fs.readFileSync(own, "utf8") : ""
+  const { converted, refused, library, gaps, waiting } = yield* Effect.tryPromise({ try: () => convert(file, name, { native, written }), catch: (e) => new Refused({ text: `Please report this: ${e instanceof Error ? e.message : String(e)}` }) })
+  // a function whose types have no counterpart only matters to those who need it
+  const program = runs(converted), byHand = functionsOf(written).map((w) => w.name), stop = refused.filter((r) => converted.functions.length === 0 || r.within === "" || r.within === "main" || converted.unfit.includes(r))
+  if (stop.length > 0) return yield* new Refused({ text: list(stop) + advice(stop) })
+  yield* Effect.sync(() => { writePackage(out, name, converted.text, program, converted.exact, library); addGaps(own, name, gaps) })
+  const open = new Set(gaps.map((g) => g.name)), foreign = refused.filter((r) => !byHand.includes(snake(r.within)))
+  const by = converted.functions.filter((f) => byHand.includes(f.blood)).length, count = converted.functions.filter((f) => f.name !== "main" && !open.has(f.name) && !byHand.includes(f.blood)).length
+  console.log(`\n  ${many(count)} converted to ${path.join(out, "main.blood")}${by ? `, ${by} written by hand in gaps.blood` : ""}`)
+  const rest = [
+    ...(gaps.length > 0 ? [left(gaps, own)] : []),
+    ...(foreign.length > 0 ? [`
+  These have types without a counterpart in Blood. Whoever needs them writes them from scratch, and what
+  takes or returns such a type can't be compared:
+
+${list(foreign, "    ")}`] : [])
+  ].join("\n") + advice([...gaps, ...foreign])
+  if (args.includes("--no-check")) return rest ? console.log(rest) : undefined
 
   const app = path.resolve(out, name)
   const [report, build] = yield* Effect.all([
-    Effect.promise(() => compare(file, path.join(path.dirname(path.resolve(out)), ".check"), { native })),
+    Effect.promise(() => compare(file, path.join(path.dirname(path.resolve(out)), ".check"), { native, ...(fs.existsSync(own) ? { gaps: { file: own, name } } : {}) })),
     Effect.promise(async () => {
-      const p = Bun.spawn(["blood", "build", "-o", app], { cwd: out, stdout: "pipe", stderr: "pipe" })
+      const p = Bun.spawn(["blood", ...(program ? ["build", "-o", app] : ["check"])], { cwd: out, stdout: "pipe", stderr: "pipe" })
       return { text: await new Response(p.stdout).text() + await new Response(p.stderr).text(), code: await p.exited }
     })
   ], { concurrency: 2 })
-  if (build.code !== 0) return yield* new Refused({ text: `  Blood refuses the result, please report this:\n${build.text.slice(0, 1500)}` })
+  if (build.code !== 0) return yield* new Refused({ text: `  Blood refuses the result${by > 0 ? "" : ", please report this"}:\n${build.text.slice(0, 1500)}` })
   const c = checks(report)
-  console.log(c.text)
-  for (const [n, why] of report.skipped) console.log(`  not checked on its own: ${n}, ${why}`)
+  if (c.text) console.log(c.text)
+  for (const [n, why] of report.skipped.filter(([n]) => !refused.some((r) => r.within === n))) console.log(`  not checked on its own: ${n}, ${why}`)
 
+  if (waiting.size > gaps.length) console.log(`  ${many([...waiting].filter((n) => !open.has(n) && n !== "main").length)} can be compared when what they use is written`)
+  if (rest) console.log(rest)
+  if (rest || !c.ok) process.exitCode = 1
+  if (!program || gaps.length > 0) return
   const before = yield* measure(["bun", file]), after = yield* measure([app])
   if (!native && (before.output !== after.output || before.code !== after.code)) return yield* new Refused({ text: "  The whole program prints something else than the original." })
   console.log(`\n${row("before", before, "needs Bun")}\n${row("after", after, `one file, ${Math.round(fs.statSync(app).size / 1000)} KB`)}\n`)
-  if (!c.ok) process.exitCode = 1
 }).pipe(Effect.catchTag("Refused", (e) => Effect.sync(() => { console.error(e.text); process.exitCode = 1 })))
 await Effect.runPromise(main)
