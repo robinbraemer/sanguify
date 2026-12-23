@@ -1,4 +1,4 @@
-import { blood } from "transfuse"
+import { blood } from "sanguify"
 
 export const join = (xs: ReadonlyArray<string>, separator = ","): string => blood("std.text.join", xs, separator)
 

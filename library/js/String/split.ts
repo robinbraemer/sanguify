@@ -1,4 +1,4 @@
-import { blood } from "transfuse"
+import { blood } from "sanguify"
 
 export const split = (s: string, separator: string): Array<string> =>
   separator === "" ? blood("library.split_units", s) : blood(".split", s, separator)

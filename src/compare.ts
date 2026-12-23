@@ -235,8 +235,8 @@ class Inputs {
     })
   }
 }
-/** How long to look for new inputs for one function, in milliseconds. */
-const PATIENCE = 2000
+/** When to stop looking for new inputs for one function, in milliseconds. The number of tries ends it long before, so that a slow computer checks the same. */
+const PATIENCE = 10000
 
 class Misfit extends Error {}
 class NoLiteral extends Error {}
@@ -264,7 +264,7 @@ const show = (v: unknown): string => JSON.stringify(v, (_, x) => typeof x === "n
 /** A file of the program without its last step. Functions and layers become exports, under their names in Blood's program. */
 const original = (src: ts.SourceFile, fns: ReadonlyMap<string, string>, layers: ReadonlyArray<string>, entry: ts.Node | undefined, mark: (s: ts.Statement) => string): string => {
   // an entry stands for the library's own function, which its proof has to call
-  const own = (s: ts.Statement) => entry?.getSourceFile() === src && (s === entry.parent.parent || ts.isImportDeclaration(s) && (s.moduleSpecifier as ts.StringLiteral).text === "transfuse")
+  const own = (s: ts.Statement) => entry?.getSourceFile() === src && (s === entry.parent.parent || ts.isImportDeclaration(s) && (s.moduleSpecifier as ts.StringLiteral).text === "sanguify")
   const text = src.statements.filter((s) => !ts.isExpressionStatement(s) && !own(s)).map(mark).join("")
   return `${text}\nexport const __fns = { ${[...fns].map(([as, name]) => `${JSON.stringify(as)}: ${name}`).join(", ")} }\nexport const __layers = [${layers.join(", ")}]\n`
 }

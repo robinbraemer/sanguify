@@ -4,9 +4,9 @@ import * as fs from "node:fs"
 import * as path from "node:path"
 import ts from "typescript"
 
-/** What comes with transfuse, and what a project adds for itself. */
+/** What comes with sanguify, and what a project adds for itself. */
 export const SHIPPED = path.join(import.meta.dir, "..", "library")
-export const OWN = path.join("transfused", "library")
+export const OWN = path.join("sanguified", "library")
 /** Declares `blood(..)`, which calls a function of Blood itself. */
 export const BLOOD = path.join(SHIPPED, "blood.ts")
 
@@ -60,7 +60,7 @@ const readable = (r: ts.ResolvedModuleWithFailedLookupLocations): ts.ResolvedMod
 
 /** Files that stay the same, however many programs are read. */
 const kept = new Map<string, ts.SourceFile>()
-/** Finds the modules an entry imports: Effect as the program has it, whatever version transfuse uses itself. */
+/** Finds the modules an entry imports: Effect as the program has it, whatever version sanguify uses itself. */
 export const hostFor = (file: string, options: ts.CompilerOptions, inside: ReadonlySet<string>): ts.CompilerHost => {
   const host = ts.createCompilerHost(options), open = host.getSourceFile
   host.getSourceFile = (f, ...rest) => {
@@ -70,7 +70,7 @@ export const hostFor = (file: string, options: ts.CompilerOptions, inside: Reado
     return s
   }
   host.resolveModuleNameLiterals = (names, from) => names.map((n) => {
-    if (n.text === "transfuse") return { resolvedModule: { resolvedFileName: BLOOD, extension: ts.Extension.Ts, isExternalLibraryImport: false } }
+    if (n.text === "sanguify") return { resolvedModule: { resolvedFileName: BLOOD, extension: ts.Extension.Ts, isExternalLibraryImport: false } }
     const as = (f: string) => ts.resolveModuleName(n.text, f, options, host)
     const theirs = inside.has(from) && !n.text.startsWith(".") ? as(file) : undefined
     return readable(theirs?.resolvedModule ? theirs : as(from))

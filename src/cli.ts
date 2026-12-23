@@ -10,11 +10,11 @@ import { convert, packageName, runs, writePackage } from "./package.ts"
 import type { Refusal } from "./model.ts"
 import { prove } from "./prove.ts"
 
-const USAGE = `transfuse PROGRAM.ts [OUT_DIR]
-transfuse prove [--brief] ENTRY.ts...
+const USAGE = `sanguify PROGRAM.ts [OUT_DIR]
+sanguify prove [--brief] ENTRY.ts...
 
 Converts an Effect program to native Blood, checks it against the original and builds it.
-OUT_DIR is transfused/PROGRAM unless given.
+OUT_DIR is sanguified/PROGRAM unless given.
 
   --native     format floats the way Blood does (1e17), not the way JavaScript does
   --no-check   only write the Blood code
@@ -60,7 +60,7 @@ const proving = (args: ReadonlyArray<string>) => Effect.gen(function* () {
   const files = args.filter((a) => a !== "--brief"), brief = files.length < args.length
   if (files.length === 0) return yield* new Refused({ text: USAGE })
   if (files.length === 1) {
-    const p = yield* Effect.promise(() => prove(files[0]!, path.resolve("transfused", ".check")))
+    const p = yield* Effect.promise(() => prove(files[0]!, path.resolve("sanguified", ".check")))
     console.log(`${p.ok ? "proven" : "NOT PROVEN"}  ${p.key}\n${p.lines.map((l) => `  ${l}`).join("\n")}`)
     if (p.blood && !brief) console.log(`\nThis is how it reads in Blood:\n\n${p.blood.trim()}`)
     if (!p.ok) process.exitCode = 1
@@ -79,7 +79,7 @@ const main = Effect.gen(function* () {
   if (args.includes("--help")) return console.log(USAGE)
   if (!input || files.length > 2 || args.some((a) => a.startsWith("--") && !known.includes(a))) return yield* new Refused({ text: USAGE })
   const file = path.resolve(input), native = args.includes("--native")
-  const out = given ?? path.join("transfused", path.basename(input, path.extname(input)))
+  const out = given ?? path.join("sanguified", path.basename(input, path.extname(input)))
   const name = packageName(path.basename(path.resolve(out)))
 
   if (!fs.existsSync(file)) return yield* new Refused({ text: `${input} does not exist` })

@@ -1,4 +1,4 @@
-import { blood } from "transfuse"
+import { blood } from "sanguify"
 
 export const charCodeAt = (s: string, index: number): number => blood("library.char_code_at(str, f64) -> f64", s, index)
 

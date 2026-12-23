@@ -1,4 +1,4 @@
-import { blood } from "transfuse"
+import { blood } from "sanguify"
 
 export const startsWith = (s: string, start: string): boolean => blood(".starts_with", s, start)
 

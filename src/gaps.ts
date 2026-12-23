@@ -1,4 +1,4 @@
-// Functions transfuse can't convert are left to somebody who writes them in Blood, in a file that is theirs.
+// Functions sanguify can't convert are left to somebody who writes them in Blood, in a file that is theirs.
 import * as fs from "node:fs"
 import type { Refusal, Written } from "./model.ts"
 
@@ -52,7 +52,7 @@ const closing = (head: string): number => {
 export const addGaps = (file: string, name: string, gaps: ReadonlyArray<Gap>): void => {
   const old = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : undefined
   if (old === undefined && gaps.length === 0) return
-  const head = `/// What transfuse left to you. It adds what is still to write and never changes what you wrote.\nnamespace ${name}\n`
+  const head = `/// What sanguify left to you. It adds what is still to write and never changes what you wrote.\nnamespace ${name}\n`
   const mine = old?.replace(/(?:^\/\/.*\n)*^(?:pub )?fn \w+\(.*requires false \{.*\}\n?/gm, "").replace(/\n{3,}/g, "\n\n").trimEnd().concat("\n") ?? head
   fs.writeFileSync(file, [mine, ...gaps.map(stub)].join("\n"))
 }

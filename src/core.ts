@@ -12,11 +12,11 @@ const binary = async (): Promise<string> => {
   const version = Bun.spawnSync(["blood", "-V"]).stdout.toString()
   const hash = new Bun.CryptoHasher("sha256").update(version)
   for (const f of files) hash.update(f).update(fs.readFileSync(path.join(SOURCE, f)))
-  const dir = path.join(process.env["XDG_CACHE_HOME"] ?? path.join(os.homedir(), ".cache"), "transfuse"), app = path.join(dir, `core-${hash.digest("hex").slice(0, 16)}`)
+  const dir = path.join(process.env["XDG_CACHE_HOME"] ?? path.join(os.homedir(), ".cache"), "sanguify"), app = path.join(dir, `core-${hash.digest("hex").slice(0, 16)}`)
   if (fs.existsSync(app)) return app
   console.error("  building the converter with your Blood, only the first time")
   // built next to its place and moved there, so two runs at once don't meet
-  const work = fs.mkdtempSync(path.join(os.tmpdir(), "transfuse-"))
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "sanguify-"))
   try {
     for (const f of files) fs.copyFileSync(path.join(SOURCE, f), path.join(work, f))
     const p = Bun.spawn(["blood", "build", "-o", "core"], { cwd: work, stdout: "pipe", stderr: "pipe" })

@@ -360,7 +360,7 @@ export class Reader extends Decoding {
 
   protected override library(l: string, x: ts.CallExpression, want: ts.Type): Expr {
     const a = x.arguments
-    if (l === "transfuse.blood" && this.inLibrary(x)) return this.native(x, this.t(x))
+    if (l === "sanguify.blood" && this.inLibrary(x)) return this.native(x, this.t(x))
     if (l === "pipe") return this.optionPipe((x.expression as ts.PropertyAccessExpression).expression, a, x, 0)
     if (l === "Function.pipe" || l === "effect.pipe") return this.optionPipe(a[0]!, a.slice(1), x, 1)
     if (l.startsWith("Option.")) {

@@ -1,4 +1,4 @@
-import { blood } from "transfuse"
+import { blood } from "sanguify"
 
 export const slice = (s: string, start = 0, end = Number.MAX_SAFE_INTEGER): string =>
   blood("library.slice(str, i64, i64) -> str", s, start, end)

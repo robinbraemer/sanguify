@@ -1,4 +1,4 @@
-import { blood } from "transfuse"
+import { blood } from "sanguify"
 
 export const indexOf = (s: string, part: string): number => blood("library.index_of(str, str) -> i64", s, part)
 

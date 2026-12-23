@@ -1,4 +1,4 @@
-import { blood } from "transfuse"
+import { blood } from "sanguify"
 
 export const padEnd = (s: string, length: number, fill = " "): string =>
   blood("library.pad_end(str, f64, str) -> str", s, length, fill)

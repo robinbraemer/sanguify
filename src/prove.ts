@@ -46,6 +46,6 @@ export const prove = async (file: string, out: string): Promise<Proof> => {
       else lines.push(`${x.name}: ${x.inputs} inputs with fractions and NaN, all the same`)
     }
   }
-  if (bad.length === 0 && !r.used.has(at.key)) bad.push("None of the functions below the entry calls the original, so nothing is proven. If they do, transfuse knows this function itself and needs no entry.")
+  if (bad.length === 0 && !r.used.has(at.key)) bad.push("None of the functions below the entry calls the original, so nothing is proven. If they do, sanguify knows this function itself and needs no entry.")
   return { key: at.key, ok: bad.length === 0, lines: [...lines, ...bad], blood: r.blood }
 }

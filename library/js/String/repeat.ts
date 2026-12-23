@@ -1,4 +1,4 @@
-import { blood } from "transfuse"
+import { blood } from "sanguify"
 
 export const repeat = (s: string, count: number): string => blood("library.repeat(str, f64) -> str", s, count)
 

@@ -1,6 +1,6 @@
 # Adding to the library
 
-Transfuse knows the language and a few basic functions itself. Pure functions of Effect are read from Effect's own source, in the version the program uses, and need nothing here. Everything else is in [`library/`](library): one small file for each function of JavaScript or Effect, written by whoever needed it first. If transfuse says that a function has no entry, you can add it in a few minutes, and your project can use it right away.
+Sanguify knows the language and a few basic functions itself. Pure functions of Effect are read from Effect's own source, in the version the program uses, and need nothing here. Everything else is in [`library/`](library): one small file for each function of JavaScript or Effect, written by whoever needed it first. If sanguify says that a function has no entry, you can add it in a few minutes, and your project can use it right away.
 
 This page is for people and agents alike.
 
@@ -18,22 +18,22 @@ export const over = (xs: ReadonlyArray<number>, limit: number): number => xs.fin
 export const empty = (xs: ReadonlyArray<string>): number => xs.findIndex((x) => x === "")
 ```
 
-**The first function says what the original does**, in TypeScript that transfuse can already convert.
+**The first function says what the original does**, in TypeScript that sanguify can already convert.
 
 - It has the name of the file. If that is a keyword, put `_` behind it: `try_`.
-- What a method is called on is the first parameter. For Effect that is the form `Effect.mapError(self, f)`; transfuse sorts out pipes.
+- What a method is called on is the first parameter. For Effect that is the form `Effect.mapError(self, f)`; sanguify sorts out pipes.
 - Parameters end up in people's code, so give them names you'd like to read there. An argument that may be left out gets a default: `end = xs.length`.
 - It may use other functions of the library. It must not call itself.
 - Effect hands the position to most functions for arrays as well: `f: (a: A, i: number) => B`.
 - A `for` loop has to count whole numbers. If a parameter may be a fraction, use `while`.
-- Options you don't handle are not in its parameters. Then transfuse refuses them instead of ignoring them.
+- Options you don't handle are not in its parameters. Then sanguify refuses them instead of ignoring them.
 
-**The other functions are the proof.** Each calls the original the way a program would. Transfuse runs them as TypeScript, with the real function, and as Blood, with your entry, on several hundred inputs: empty lists, `NaN`, emoji and random values. So give them parameters that reach every branch, use the function with different types, and call it once inside itself. Arrays and texts have no `.pipe`, so write `pipe(xs, Array.take(2))`.
+**The other functions are the proof.** Each calls the original the way a program would. Sanguify runs them as TypeScript, with the real function, and as Blood, with your entry, on several hundred inputs: empty lists, `NaN`, emoji and random values. So give them parameters that reach every branch, use the function with different types, and call it once inside itself. Arrays and texts have no `.pipe`, so write `pipe(xs, Array.take(2))`.
 
-Numbers are tried twice. Transfuse uses integers where it can, but the next program may pass `x / 2` or `NaN`, so your entry has to be right for those too, or be refused.
+Numbers are tried twice. Sanguify uses integers where it can, but the next program may pass `x / 2` or `NaN`, so your entry has to be right for those too, or be refused.
 
 ```sh
-bunx github:robinbraemer/transfuse prove transfused/library/js/Array/findIndex.ts
+bunx github:robinbraemer/sanguify prove sanguified/library/js/Array/findIndex.ts
 ```
 
 If it differs, you see the shortest input that shows it. If it is right, you see how your entry reads in Blood.
@@ -43,7 +43,7 @@ If it differs, you see the shortest input that shows it. If it is right, you see
 `blood` calls a function of Blood itself:
 
 ```ts
-import { blood } from "transfuse"
+import { blood } from "sanguify"
 
 export const startsWith = (s: string, start: string): boolean => blood(".starts_with", s, start)
 ```
@@ -56,13 +56,13 @@ Look out for what the two languages count differently. JavaScript measures text 
 
 ## When it can't be an entry
 
-An entry can only use types that transfuse knows. For functions around `Stream`, fibers or promises the converter itself has to learn something first, which [AGENTS.md](AGENTS.md) explains. Please open an issue with a small example.
+An entry can only use types that sanguify knows. For functions around `Stream`, fibers or promises the converter itself has to learn something first, which [AGENTS.md](AGENTS.md) explains. Please open an issue with a small example.
 
 ## Sharing it
 
-1. Look for an open pull request with the same name: `gh pr list --repo robinbraemer/transfuse --search "js/Array/findIndex in:title"`. If there is one, use it. You don't have to wait until it is merged: `gh pr diff NUMBER --repo robinbraemer/transfuse | git apply --directory=transfused`. Read it first, it becomes part of your program.
+1. Look for an open pull request with the same name: `gh pr list --repo robinbraemer/sanguify --search "js/Array/findIndex in:title"`. If there is one, use it. You don't have to wait until it is merged: `gh pr diff NUMBER --repo robinbraemer/sanguify | git apply --directory=sanguified`. Read it first, it becomes part of your program.
 2. **Agents: ask your user before you publish anything.**
-3. Copy the file from `transfused/library/` to `library/` and open a pull request with the name as its title: `js/Array/findIndex`. One entry, one pull request.
+3. Copy the file from `sanguified/library/` to `library/` and open a pull request with the name as its title: `js/Array/findIndex`. One entry, one pull request.
 4. Nothing in it may come from the project you needed it for: no code, no names, no data.
 
 GitHub proves the entry again and shows the reviewer the Blood that comes out. So what is left to review is a few lines.

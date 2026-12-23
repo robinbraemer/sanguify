@@ -1,14 +1,14 @@
 {
-  "name": "transfuse",
+  "name": "sanguify",
   "version": "0.0.0",
   "private": true,
   "license": "MIT",
-  "repository": "github:robinbraemer/transfuse",
-  "description": "Turns Effect TypeScript into a native Blood binary, checked against the original",
+  "repository": "github:robinbraemer/sanguify",
+  "description": "Your agent rewrites Effect TypeScript in native Blood, sanguify checks that it still does the same",
   "type": "module",
   "exports": "./library/blood.ts",
   "bin": {
-    "transfuse": "src/cli.ts"
+    "sanguify": "src/cli.ts"
   },
   "scripts": {
     "check": "tsc",

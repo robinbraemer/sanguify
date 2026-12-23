@@ -1,4 +1,4 @@
-import { blood } from "transfuse"
+import { blood } from "sanguify"
 
 export const toSorted = <A>(xs: ReadonlyArray<A>, compare: (a: A, b: A) => number): Array<A> => {
   let sorted = xs.slice()

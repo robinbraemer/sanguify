@@ -8,7 +8,7 @@ const entry = `export const at = <A>(xs: ReadonlyArray<A>, index: number): A | u
   return i >= 0 && i < xs.length ? xs[i] : undefined
 }`
 const uses = "export const one = (xs: ReadonlyArray<string>, i: number): string | undefined => xs.at(i)"
-const trim = (blood: string) => `import { blood } from "transfuse"\nexport const trim = (s: string): string => blood("${blood}", s)\nexport const clean = (s: string): string => s.trim()`
+const trim = (blood: string) => `import { blood } from "sanguify"\nexport const trim = (s: string): string => blood("${blood}", s)\nexport const clean = (s: string): string => s.trim()`
 interface Case { readonly key: string; readonly says: string; readonly ts: string; readonly blood?: string }
 const cases: Record<string, Case> = {
   "a good one": { key: "js/Array/at", says: "proven", ts: `${entry}\n${uses}` },

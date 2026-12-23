@@ -1,4 +1,4 @@
-import { blood } from "transfuse"
+import { blood } from "sanguify"
 
 export const toLowerCase = (s: string): string => blood("library.to_lower_case", s)
 

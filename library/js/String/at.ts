@@ -1,4 +1,4 @@
-import { blood } from "transfuse"
+import { blood } from "sanguify"
 
 export const at = (s: string, index: number): string | undefined =>
   blood("library.at_unit(str, f64) -> Option<str>", s, index)

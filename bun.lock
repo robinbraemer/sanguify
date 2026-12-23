@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "transfuse",
+      "name": "sanguify",
       "dependencies": {
         "effect": "4.2.1",
         "randexp": "0.5.3",

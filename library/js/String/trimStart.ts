@@ -1,4 +1,4 @@
-import { blood } from "transfuse"
+import { blood } from "sanguify"
 
 export const trimStart = (s: string): string => blood("library.trim_start", s)
 

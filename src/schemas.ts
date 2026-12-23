@@ -25,7 +25,7 @@ export interface Schemas { readonly nodes: ReadonlyArray<Node>; readonly asked: 
  * An answer that is text says why there is none.
  */
 export const schemasOf = (asked: ReadonlyArray<ts.Expression>, files: ReadonlyArray<ts.SourceFile>): Schemas => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "transfuse-schemas-"))
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sanguify-schemas-"))
   try {
     const texts = Object.fromEntries(files.map((f) => [fs.realpathSync(f.fileName), f.statements.filter((s) => s.kind !== EXPRESSION).map((s) => s.getFullText()).join("")
       + `\nexport const __asked = [${asked.map((e, i) => e.getSourceFile() === f ? `[${i}, () => (${e.getText()})]` : "").filter(Boolean).join(", ")}]\n`]))

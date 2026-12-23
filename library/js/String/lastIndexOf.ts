@@ -1,4 +1,4 @@
-import { blood } from "transfuse"
+import { blood } from "sanguify"
 
 export const lastIndexOf = (s: string, part: string, position = Number.MAX_SAFE_INTEGER): number =>
   blood("library.last_index_of(str, str, f64) -> i64", s, part, position)

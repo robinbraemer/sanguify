@@ -1,4 +1,4 @@
-import { blood } from "transfuse"
+import { blood } from "sanguify"
 
 export const includes = (s: string, part: string): boolean => blood(".contains", s, part)
 

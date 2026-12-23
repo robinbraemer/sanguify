@@ -1,4 +1,4 @@
-import { blood } from "transfuse"
+import { blood } from "sanguify"
 
 export const substring = (s: string, start: number, end = Number.MAX_SAFE_INTEGER): string =>
   blood("library.substring(str, f64, f64) -> str", s, start, end)

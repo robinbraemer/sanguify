@@ -1,4 +1,4 @@
-import { blood } from "transfuse"
+import { blood } from "sanguify"
 
 export const replaceAll = (s: string, part: string, by: string): string => blood("library.replace_all", s, part, by)
 
