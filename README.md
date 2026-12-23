@@ -113,3 +113,7 @@ bun run test
 ```
 
 [AGENTS.md](AGENTS.md) explains the code and the rules it follows, for people too.
+
+## License
+
+[MIT](LICENSE)
