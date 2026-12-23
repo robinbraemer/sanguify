@@ -12,5 +12,6 @@ for (const x of r.rows) {
   const extra = [x.beyond ? ` (${x.beyond} differ beyond 2^53)` : "", x.zeros ? ` (${x.zeros} give 0 for -0)` : ""].join("")
   console.log(x.inputs === 0 ? `UNTESTED  ${x.name}: no input was usable` : `${x.differ ? "DIFFERENT" : "same     "} ${x.name}: ${x.inputs} inputs${x.differ ? `, ${x.differ} differ, shortest: ${x.shortest}` : ""}${extra}`)
 }
+for (const p of r.missed) console.log(`  not reached ${path.basename(p.file)}:${p.line} ${p.within}: ${p.text}${p.outcome === undefined ? "" : ` is never ${p.outcome}`}`)
 for (const [n, why] of r.skipped) console.log(`skipped   ${n}: ${why}`)
 process.exitCode = passed(r) ? 0 : 1

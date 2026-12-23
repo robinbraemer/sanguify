@@ -28,28 +28,37 @@ export const decode = (v: unknown): unknown => {
   return Object.fromEntries(Object.entries(o).map(([k, x]) => [k, decode(x)]))
 }
 
-export type Answer = { readonly kind: "value" | "error"; readonly value: unknown; readonly args: unknown[] } | { readonly kind: "defect" }
+/** `fresh` are the branches that nobody has come by before in the same `round`, or all of them without one. */
+export type Answer = { readonly fresh: ReadonlyArray<number> } & ({ readonly kind: "value" | "error"; readonly value: unknown; readonly args: unknown[] } | { readonly kind: "defect" })
+export interface Question { readonly name: string; readonly round: string | undefined; readonly effect: boolean; readonly args: unknown[] }
 
 if (import.meta.main) {
   const texts = JSON.parse(await Bun.file(process.argv[2]!).text()) as Record<string, string>
   Bun.plugin({ name: "original", setup: (b) => { b.onLoad({ filter: /\.[cm]?tsx?$/ }, async (a) => ({ contents: texts[a.path] ?? await Bun.file(a.path).text(), loader: a.path.endsWith("x") ? "tsx" : "ts" })) } })
+  // the marks in the text of the original, see branches.ts
+  const rounds = new Map<string, Set<number>>()
+  let seen = new Set<number>(), fresh: number[] = []
+  const at = (k: number): void => { if (!seen.has(k)) { seen.add(k); fresh.push(k) } }
+  Object.assign(globalThis, { __at: at, __is: (k: number, v: boolean): boolean => { at(v ? k : k + 1); return v } })
   const mods: Array<{ __fns: Record<string, (...a: unknown[]) => unknown>; __layers: Layer.Layer<never>[] }> = []
   for (const f of Object.keys(texts)) mods.push(await import(f))
   const fns = Object.assign({}, ...mods.map((m) => m.__fns)) as Record<string, (...a: unknown[]) => unknown>
   const layer = Layer.mergeAll(...mods.flatMap((m) => m.__layers) as [Layer.Layer<never>])
-  process.on("message", (m: { name: string; effect: boolean; args: unknown[] }) => {
+  process.on("message", (m: Question) => {
+    seen = m.round === undefined ? new Set() : rounds.get(m.round) ?? new Set(); fresh = []
+    if (m.round !== undefined) rounds.set(m.round, seen)
     const args = m.args.map(decode)
     const send = (a: Answer) => { process.send!(a) }
-    const done = (kind: "value" | "error", value: unknown) => send({ kind, value: encode(value), args: args.map(encode) })
+    const done = (kind: "value" | "error", value: unknown) => send({ kind, fresh, value: encode(value), args: args.map(encode) })
     try {
       const raw = fns[m.name]!(...args)
       if (!m.effect) return done("value", raw) // an Option counts as an effect too, so the type decides
       void Effect.runPromiseExit((raw as Effect.Effect<unknown, unknown>).pipe(Effect.provide(layer))).then((exit) => {
         if (Exit.isSuccess(exit)) return done("value", exit.value)
         const f = Cause.findErrorOption(exit.cause)
-        return Option.isSome(f) ? done("error", f.value) : send({ kind: "defect" })
+        return Option.isSome(f) ? done("error", f.value) : send({ kind: "defect", fresh })
       })
-    } catch { send({ kind: "defect" }) }
+    } catch { send({ kind: "defect", fresh }) }
   })
   process.send!("ready")
 }

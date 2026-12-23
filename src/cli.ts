@@ -38,11 +38,18 @@ const row = (name: string, r: Run, needs: string): string => `  ${name.padEnd(8)
 
 const list = (refused: ReadonlyArray<Refusal>, before = ""): string => [...refused].sort((a, b) => a.line - b.line).map((r) => `${before}${r.file}:${r.line}: ${r.why}`).join("\n")
 
+/** What the inputs didn't come by, so that nobody takes it for checked. */
+const unseen = (r: Report): string => {
+  const n = r.missed.length, shown = r.missed.slice(0, 20)
+  if (n === 0) return ""
+  return `\n\n  No input came by ${n === 1 ? "this place" : `these ${n} places`}, so nothing is known about ${n === 1 ? "it" : "them"}:\n\n${shown.map((p) => `    ${path.relative(process.cwd(), p.file)}:${p.line}  ${p.within}: ${p.text}${p.outcome === undefined ? "" : ` is never ${p.outcome}`}`).join("\n")}${n > shown.length ? `\n    and ${n - shown.length} more` : ""}`
+}
+
 const checks = (r: Report): { ok: boolean; text: string } => {
   const bad = r.rows.filter((x) => x.differ > 0), total = r.rows.reduce((n, x) => n + x.inputs, 0)
   if (r.error) return { ok: false, text: `  The check itself failed: ${r.error}` }
   if (r.rows.length === 0) return { ok: true, text: "" }
-  if (bad.length === 0) return { ok: true, text: `  ${total.toLocaleString("en-US")} checks against your TypeScript: all identical` }
+  if (bad.length === 0) return { ok: true, text: `  ${total.toLocaleString("en-US")} checks against your TypeScript: all identical${unseen(r)}` }
   return { ok: false, text: `  ${bad.length} of ${r.rows.length} functions differ from your TypeScript:\n${bad.map((x) => `    ${x.name}(${x.shortest})`).join("\n")}` }
 }
 

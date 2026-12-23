@@ -20,6 +20,7 @@
   },
   "dependencies": {
     "effect": "4.2.1",
+    "randexp": "0.5.3",
     "typescript": "5.9.3"
   },
   "devDependencies": {

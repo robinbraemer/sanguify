@@ -7,7 +7,8 @@ import ts from "typescript"
 import type { Signature, Type, TypeDecl } from "./model.ts"
 import { convert, packageName, type Result, writePackage } from "./package.ts"
 import { functionsOf } from "./gaps.ts"
-import { type Answer, decode, encode } from "./oracle.ts"
+import { marked, type Place, sample, type Words, wordsOf } from "./branches.ts"
+import { type Answer, decode, encode, type Question } from "./oracle.ts"
 
 interface Case { readonly shown: string; readonly extreme: boolean }
 
@@ -31,6 +32,8 @@ interface Target { readonly name: string; readonly at: ts.Node & { readonly name
 /** Makes inputs for the functions of a program and writes them as Blood. */
 class Inputs {
   rand = random(1)
+  /** What the function at hand asks for. */
+  words: Words = { texts: [], numbers: [], patterns: [] }
   private readonly decls: ReadonlyMap<string, TypeDecl>
   private readonly names: ReadonlyMap<string, string>
   constructor(private readonly r: Result) {
@@ -85,7 +88,7 @@ class Inputs {
     const go = (x: Slot) => this.value(x, depth + 1), t = this.types.wide(s.t)
     if (this.rand() < 0.15) return this.pick(this.specials(s, 1))
     if (s.ty === "Bool") return this.rand() < 0.5
-    if (s.ty === "Text") return s.t.isUnion() || s.t.isStringLiteral() ? this.pick(this.specials(s, 1)) : Array.from({ length: this.int(12) }, () => this.pick([..."abcxyzAB019 ,.-_äöß€😀"])).join("")
+    if (s.ty === "Text") return s.t.isUnion() || s.t.isStringLiteral() ? this.pick(this.specials(s, 1)) : this.rand() < 0.4 ? this.phrase() : Array.from({ length: this.int(12) }, () => this.pick([..."abcxyzAB019 ,.-_äöß€😀"])).join("")
     if (typeof s.ty !== "object") return undefined
     if ("Number" in s.ty) return s.ty.Number.slot === 1
       ? this.pick([() => this.rand() * 1000, () => (this.rand() - 0.5) * 10 ** (this.int(30) - 10), () => this.int(2000) / 4 - 100])()
@@ -95,6 +98,79 @@ class Inputs {
     if ("Tuple" in s.ty) return this.items(s).map(go)
     if (t.isUnion()) return go({ t: this.pick(t.types), ty: s.ty })
     return { ...this.tagged(t), ...Object.fromEntries(this.fields({ t, ty: s.ty }, this.types.tag(t)).map((f) => [f.name, go(f)])) }
+  }
+
+  // ---- values close to others
+
+  /** A word of the code, or one that a pattern in it looks for. */
+  private word(): string {
+    const { texts, patterns } = this.words, i = this.int(texts.length + patterns.length)
+    return texts.length + patterns.length === 0 ? this.pick(STRINGS) : i < texts.length ? texts[i]! : sample(patterns[i - texts.length]!, (n) => this.int(n))
+  }
+  private phrase(): string { return Array.from({ length: 1 + this.int(4) }, () => this.word()).join(this.pick([" ", " ", ""])) }
+  private near(v: string): string {
+    const at = this.int(v.length + 1), to = Math.min(v.length, at + 1 + this.int(5)), parts = v.split(" ")
+    const out = this.pick([
+      () => this.word(), () => this.phrase(), () => v.slice(0, at) + this.word() + v.slice(at), () => `${v} ${this.word()}`, () => `${this.word()} ${v}`,
+      () => v.slice(0, at) + v.slice(to), () => v.slice(0, to) + v.slice(at), () => v.slice(0, at) + this.pick([..." ,.-_=\"'\\\n01aZä😀"]) + v.slice(to),
+      () => parts.with(this.int(parts.length), this.word()).join(" ")
+    ])().slice(0, 400)
+    return [...out].filter((c) => c.isWellFormed()).join("")
+  }
+  /** `v` with a small change somewhere. */
+  change(v: unknown, s: Slot): unknown {
+    if (this.rand() < 0.1) return this.value(s)
+    if (s.ty === "Text") return s.t.isUnion() || s.t.isStringLiteral() ? this.pick(this.specials(s, 1)) : this.near(v as string)
+    if (typeof s.ty !== "object") return this.value(s)
+    if ("Number" in s.ty) {
+      // what is beyond 2^53 is another matter, so integers stay far from it
+      const fits = s.ty.Number.slot === 1 ? () => true : (x: number) => Number.isInteger(x) && Math.abs(x) <= 2 ** 31 && !Object.is(x, -0)
+      const n = v as number, own = this.words.numbers.filter(fits), w = own.length > 0 ? this.pick(own) : this.int(5)
+      return this.pick([w, w + 1, w - 1, -w, n + 1, n - 1, -n, n + w, n * 2].filter(fits))
+    }
+    if ("Option" in s.ty) {
+      const plain = this.types.optional(s.t), some = plain ? v !== undefined : Option.isSome(v as Option.Option<unknown>)
+      if (!some || this.rand() < 0.2) return this.value(s)
+      const x = this.change(plain ? v : (v as Option.Some<unknown>).value, this.inside(s))
+      return plain ? x : Option.some(x)
+    }
+    if ("List" in s.ty) {
+      const xs = v as unknown[], i = this.int(xs.length), el = this.inside(s)
+      if (xs.length === 0 || this.rand() < 0.3) return xs.toSpliced(i, 0, this.value(el))
+      return this.pick([() => xs.with(i, this.change(xs[i], el)), () => xs.with(i, this.change(xs[i], el)), () => xs.toSpliced(i, 1), () => xs.toSpliced(i, 0, xs[this.int(xs.length)]), () => [...xs, ...xs].slice(0, 40)])()
+    }
+    if ("Tuple" in s.ty) { const all = this.items(s), i = this.int(all.length); return (v as unknown[]).with(i, this.change((v as unknown[])[i], all[i]!)) }
+    const t = this.types.wide(s.t), tag = (v as { _tag?: string })._tag, m = t.isUnion() ? t.types.find((x) => this.types.tag(x) === tag)! : t
+    const fs = this.fields({ t: m, ty: s.ty }, tag)
+    if (fs.length === 0 || t.isUnion() && this.rand() < 0.2) return this.value(s)
+    const f = this.pick(fs)
+    return { ...v as object, [f.name]: this.change((v as Record<string, unknown>)[f.name], f) }
+  }
+  /** Looks for inputs that take the original somewhere new, starting from `first`. In the end come some that are close to all of them. */
+  async explore(o: Original, t: Target, first: ReadonlyArray<unknown[]>, room: number, tries: number): Promise<unknown[][]> {
+    const good: unknown[][] = [], kept: unknown[][] = [], ends = new Set<string>()
+    let slow = 0
+    const fresh = async (args: unknown[]): Promise<boolean> => {
+      const a = await o.call({ name: t.name, round: t.name, effect: t.effect, args })
+      if (a === undefined) { slow++; return false }
+      const kind = a.kind === "defect" ? "" : outcome(decode(a.value)), seen = ends.has(kind)
+      ends.add(kind)
+      return a.kind !== "defect" && (a.fresh.length > 0 || !seen)
+    }
+    const end = performance.now() + PATIENCE
+    for (const args of first) if (await fresh(args)) good.push(args)
+    if (t.params.length === 0 || good.length === 0) return []
+    const next = (): unknown[] => {
+      let args = this.pick(good)
+      for (let i = 0; i <= this.int(3); i++) { const j = this.int(args.length); args = args.with(j, this.change(args[j], t.params[j]!)) }
+      return args
+    }
+    for (let i = 0, since = 0; i < tries && since < tries / 4 && slow < 5 && kept.length < room && performance.now() < end; i++, since++) {
+      const args = next()
+      if (await fresh(args)) { good.push(args); kept.push(args); since = 0 }
+    }
+    while (kept.length < room) kept.push(next())
+    return kept
   }
 
   // ---- values as Blood source
@@ -149,6 +225,11 @@ class Inputs {
     })
   }
 }
+/** How long to look for new inputs for one function, in milliseconds. */
+const PATIENCE = 1000
+/** What kind of result it is. */
+const outcome = (v: unknown): string => typeof v === "boolean" || v === undefined ? String(v) : Array.isArray(v) ? `list ${Math.min(v.length, 3)}` : typeof v === "object" && v !== null ? `${(v as { _tag?: string })._tag}` : v === "" ? "empty" : typeof v
+
 class Misfit extends Error {}
 class NoLiteral extends Error {}
 class NoLayer extends Error {}
@@ -171,10 +252,10 @@ const beyond = (v: unknown): boolean => typeof v === "number" ? Number.isInteger
 const show = (v: unknown): string => JSON.stringify(v, (_, x) => typeof x === "number" && (!Number.isFinite(x) || Object.is(x, -0)) ? `<${Object.is(x, -0) ? "-0" : x}>` : x === undefined ? "<undefined>" : x) ?? "undefined"
 
 /** A file of the program without its last step. Functions and layers become exports, under their names in Blood's program. */
-const original = (src: ts.SourceFile, fns: ReadonlyMap<string, string>, layers: ReadonlyArray<string>, entry: ts.Node | undefined): string => {
+const original = (src: ts.SourceFile, fns: ReadonlyMap<string, string>, layers: ReadonlyArray<string>, entry: ts.Node | undefined, mark: (s: ts.Statement) => string): string => {
   // an entry stands for the library's own function, which its proof has to call
   const own = (s: ts.Statement) => entry?.getSourceFile() === src && (s === entry.parent.parent || ts.isImportDeclaration(s) && (s.moduleSpecifier as ts.StringLiteral).text === "transfuse")
-  const text = src.statements.filter((s) => !ts.isExpressionStatement(s) && !own(s)).map((s) => s.getFullText()).join("")
+  const text = src.statements.filter((s) => !ts.isExpressionStatement(s) && !own(s)).map(mark).join("")
   return `${text}\nexport const __fns = { ${[...fns].map(([as, name]) => `${JSON.stringify(as)}: ${name}`).join(", ")} }\nexport const __layers = [${layers.join(", ")}]\n`
 }
 
@@ -186,14 +267,14 @@ class Original {
   private wait(ms: number): Promise<unknown> {
     return new Promise((done) => { const t = setTimeout(() => done(undefined), ms); this.answer = (a) => { clearTimeout(t); done(a) } })
   }
-  async call(name: string, effect: boolean, args: unknown[]): Promise<Answer | undefined> {
+  async call(q: Question): Promise<Answer | undefined> {
     if (!this.child) {
       const ready = this.wait(10000)
       this.child = Bun.spawn(["bun", path.join(import.meta.dir, "oracle.ts"), this.file], { stdio: ["ignore", "ignore", "inherit"], ipc: (m) => this.answer(m) })
       if ((await ready) !== "ready") throw new Error("the original does not start")
     }
     const a = this.wait(this.limit)
-    this.child.send({ name, effect, args: args.map(encode) })
+    this.child.send({ ...q, args: q.args.map(encode) })
     const r = await a as Answer | undefined
     if (r === undefined) this.close()
     return r
@@ -203,14 +284,14 @@ class Original {
 
 export interface Row { readonly name: string; readonly takes: number; /** Does it take integers? */ readonly numbers: boolean; readonly inputs: number; readonly differ: number; readonly shortest: string | undefined; readonly beyond: number; readonly zeros: number }
 /** `used` names the entries of the library that took part, `blood` is what was compared. */
-export interface Report { readonly used: ReadonlySet<string>; readonly blood: string; readonly rows: ReadonlyArray<Row>; readonly skipped: ReadonlyArray<readonly [string, string]>; readonly notes: ReadonlyArray<string>; readonly error: string | undefined }
+export interface Report { readonly used: ReadonlySet<string>; readonly blood: string; readonly rows: ReadonlyArray<Row>; readonly skipped: ReadonlyArray<readonly [string, string]>; readonly notes: ReadonlyArray<string>; /** Branches of the compared functions that no input came by. */ readonly missed: ReadonlyArray<Place>; readonly error: string | undefined }
 
 /** How many groups of checks go into one program. */
 const PART = 400
 
 /** Compares every function of `file`; the generated test package goes to `dir`. */
 export const compare = async (file: string, dir: string, { cases = 300, seed = 1, native = false, floats = false, library = undefined as string | undefined, gaps = undefined as { readonly file: string; readonly name: string } | undefined } = {}): Promise<Report> => {
-  const notes: string[] = [], rows: Row[] = []
+  const notes: string[] = [], rows: Row[] = [], places: Place[] = [], reached = new Set<number>(), missed: Place[] = []
   const name = gaps?.name ?? `${packageName(path.basename(file, ".ts"))}_${floats ? "floats" : "compare"}`, out = path.join(dir, name), r = await convert(file, name, { native, all: true, floats, ...(library ? { library } : {}), ...(gaps ? { written: fs.readFileSync(gaps.file, "utf8") } : {}) }), used = r.reader.used, blood = r.converted.text + r.library
   const byHand = new Set(gaps ? functionsOf(fs.readFileSync(gaps.file, "utf8")).map((w) => w.name) : [])
   const inputs = new Inputs(r), found = inputs.targets(byHand), skipped = r.refused.map((x): [string, string] => [x.within || path.basename(file), `${x.file}:${x.line}: ${x.why}`])
@@ -219,7 +300,7 @@ export const compare = async (file: string, dir: string, { cases = 300, seed = 1
   // the original runs where it is, with these texts instead of the files
   const texts = Object.fromEntries(r.files.flatMap((f) => {
     const fns = new Map(found.filter((t) => t.at.getSourceFile() === f).map((t) => [t.name, `${t.value ? "() => " : ""}${t.at.name!.getText()}`])), layers = f === r.source ? [...r.layers.values()] : []
-    return f === r.source || fns.size + layers.length > 0 ? [[f.fileName, original(f, fns, layers, r.entry)]] : []
+    return f === r.source || fns.size + layers.length > 0 ? [[fs.realpathSync(f.fileName), original(f, fns, layers, r.entry, (s) => marked(s, r.reader.checker, places))]] : []
   }))
   fs.writeFileSync(path.join(out, "original.json"), JSON.stringify(texts))
   const ts_ = new Original(path.join(out, "original.json"))
@@ -229,23 +310,26 @@ export const compare = async (file: string, dir: string, { cases = 300, seed = 1
     if (t.signature.prints) { skipped.push([t.name, "prints instead of returning"]); continue }
     if (t.params.some((p) => typeof p.ty === "object" && "Code" in p.ty)) { skipped.push([t.name, "takes a function or an effect"]); continue }
     try {
+      inputs.words = wordsOf(t.at, r.reader.checker, (f) => r.files.includes(f))
       const ps = t.params, list: Case[] = [], cols = ps.map((p) => inputs.specials(p)), all: Array<{ args: unknown[]; extreme: boolean }> = []
       const add = (i: number, v: unknown, extreme: boolean) => all.push({ args: ps.map((p, j) => j === i ? v : inputs.value(p)), extreme })
       cols.forEach((col, i) => { for (const v of col) add(i, v, false) })
-      for (let i = 0; i < (ps.length === 0 ? 1 : cases); i++) add(-1, undefined, false)
+      for (let i = 0; i < (ps.length === 0 ? 1 : cases / 2); i++) add(-1, undefined, false)
+      for (const args of await inputs.explore(ts_, t, all.map((x) => x.args), cases / 2, cases * 20)) all.push({ args, extreme: false })
       ps.forEach((p, i) => { if (typeof p.ty === "object" && "Number" in p.ty && p.ty.Number.slot === 0) for (const v of EXTREME_INTS) add(i, v, true) })
       let blocks: string[] = [], thrown = 0, slow = 0, hidden = 0, large = 0
       const flush = () => { if (blocks.length) chunks.push(`fn check__${chunks.length}() needs { std.sys.Stdio, std.tasks.Tasks${t.signature.needs.map((n) => `, ${n}`).join("")} } {\n${blocks.join("\n")}\n}`); blocks = [] }
       const first = chunks.length
       for (const { args, extreme } of all) {
         const shown = args.map(show).join(", ")
-        const lets = args.map((a, i) => `    let a${i}: ${written(ps[i]!.ty)} = ${inputs.literal(a, ps[i]!)}`)
         const call = `${t.blood}(${ps.map((p, i) => p.changes ? `mut a${i}` : `a${i}`).join(", ")})`
-        let test: string, expected: string, far = extreme
+        let lets: string[], test: string, expected: string, far = extreme, came: ReadonlyArray<number> = []
         try {
-          const a = await ts_.call(t.name, t.effect, args)
+          lets = args.map((a, i) => `    let a${i}: ${written(ps[i]!.ty)} = ${inputs.literal(a, ps[i]!)}`)
+          const a = await ts_.call({ name: t.name, round: undefined, effect: t.effect, args })
           if (a === undefined) { slow++; continue }
           if (a.kind === "defect") { thrown++; continue }
+          came = a.fresh
           if (JSON.stringify(a.value).length > 20000) { large++; continue }
           const value = decode(a.value), changed = byHand.has(t.blood) ? ps.findIndex((p, i) => !p.changes && JSON.stringify(a.args[i]) !== JSON.stringify(encode(args[i]))) : -1
           if (changed >= 0) throw new Misfit(`a change to its argument ${changed + 1}, which has to be \`mut\``)
@@ -271,6 +355,7 @@ export const compare = async (file: string, dir: string, { cases = 300, seed = 1
           hidden++; continue
         }
         list.push({ shown: `${shown} should give ${expected}`, extreme: far })
+        came.forEach((k) => reached.add(k))
         blocks.push(`std.sys.Stdio.write_out("@ ${t.blood} ${list.length - 1}\\n") ?? ()\n{\n${lets.join("\n")}\n    let ok: bool = ${test}\n    report__("${t.blood}", ${list.length - 1}, ok)\n}`)
         if (blocks.length >= 25) flush()
       }
@@ -285,6 +370,10 @@ export const compare = async (file: string, dir: string, { cases = 300, seed = 1
     } catch (e) { if (!(e instanceof NoLayer)) throw e; skipped.push([t.name, e.message]) }
   }
   ts_.close()
+  const entered = new Set(places.filter((_, i) => reached.has(i)).map((p) => `${p.file} ${p.within}`))
+  // one line says enough
+  const open = new Map(places.flatMap((p, i) => reached.has(i) || !entered.has(`${p.file} ${p.within}`) ? [] : [[`${p.file}:${p.line}`, p] as const]).reverse())
+  missed.push(...[...open.values()].reverse())
   const support = (from: number, to: number) => `fn report__(name: str, i: i64, ok: bool) needs { std.sys.Stdio } { if !ok { std.sys.Stdio.write_out("! $name $i\\n") ?? () } }
 /// Bit for bit, NaN equals itself. A result that differs only as -0 and 0 is counted on its own.
 fn same__(a: f64, b: f64, id: str) -> bool needs { std.sys.Stdio } {
@@ -312,7 +401,7 @@ ${chunks.slice(from, to).map((_, n) => from + n).map((i) => `        if from <= 
     return await build.exited === 0 ? undefined : said
   }))
   const refused = builds.find((b) => b !== undefined)
-  if (refused !== undefined) return { used, blood, rows, skipped, notes, error: `Blood refuses the converted program:\n${refused.slice(0, 1500)}` }
+  if (refused !== undefined) return { used, blood, rows, skipped, notes, missed, error: `Blood refuses the converted program:\n${refused.slice(0, 1500)}` }
   const by = new Map(found.map((t) => [t.blood, t.name])), bad: Array<{ name: string; i: number }> = [], ran = new Map<string, Set<number>>(), halves = new Map<string, number>(), lines: string[] = []
   // a crash ends the process, so the rest starts again behind the group that crashed
   for (const p of parts) for (let from = p.from; from < p.to;) {
@@ -320,7 +409,7 @@ ${chunks.slice(from, to).map((_, n) => from + n).map((i) => `        if from <= 
     lines.push(...part)
     if (run.exitCode === 0) break
     const last = part.findLast((l) => l.startsWith("@ "))?.split(" "), at = Number(part.findLast((l) => l.startsWith("# "))?.slice(2) ?? NaN)
-    if (!last || Number.isNaN(at)) return { used, blood, rows, skipped, notes, error: `the compared program does not run: ${run.stderr.toString().slice(0, 300)}` }
+    if (!last || Number.isNaN(at)) return { used, blood, rows, skipped, notes, missed, error: `the compared program does not run: ${run.stderr.toString().slice(0, 300)}` }
     const fn = by.get(last[1]!)!, i = Number(last[2]), why = run.stderr.toString().trim().split("\n")[0]!.slice(0, 120)
     // half an emoji is text in JavaScript, Blood stops there instead of going on with something else
     if (why.includes("utf8_boundary") && /[\ud800-\udfff]/.test(tested.get(fn)![i]!.shown)) halves.set(fn, (halves.get(fn) ?? 0) + 1)
@@ -341,6 +430,6 @@ ${chunks.slice(from, to).map((_, n) => from + n).map((i) => `        if from <= 
     const real = mine.filter((x) => !x.extreme)
     rows.push({ name: n, takes: found.find((t) => t.name === n)!.params.length, numbers: JSON.stringify(found.find((t) => t.name === n)!.params.map((p) => p.ty)).includes('"slot":0'), inputs: ran.get(n)?.size ?? 0, differ: real.length, shortest: real[0]?.shown.slice(0, 300), beyond: mine.length - real.length, zeros: zeros(n) })
   }
-  return { used, blood, rows, skipped, notes, error: undefined }
+  return { used, blood, rows, skipped, notes, missed, error: undefined }
 }
 export const passed = (r: Report): boolean => r.error === undefined && r.rows.every((x) => x.differ === 0 && x.inputs > 0)
