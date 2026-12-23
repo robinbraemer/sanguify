@@ -24,7 +24,8 @@ pub enum Type {
     /// Code that doesn't come back.
     Never
     Bool
-    /// Integer or float. The core decides, one decision for every slot.
+    /// Integer or float. The core decides, one decision for every slot. Slot 0 is always an integer,
+    /// slot 1 always a float.
     Number { slot: u64 }
     Text
     Option { of: Type }
@@ -32,8 +33,8 @@ pub enum Type {
     Tuple { items: Vec<Type> }
     Result { value: Type, error: Type }
     Named { name: str }
-    /// A piece of work a function gets passed.
-    Action { value: Type, errors: Vec<str> }
+    /// Code a function gets passed: what it takes, gives, and how it fails.
+    Code { takes: Vec<Type>, value: Type, errors: Vec<str> }
 }
 
 @derive(std.Json, Eq)
@@ -61,6 +62,9 @@ pub struct Function {
     pub body: Expr
     /// A value with a name, not something to call.
     pub constant: bool
+    /// Functions with the same text here come from one generic function, with `.2` and so on behind
+    /// its name. Those that end up with the same types are written once.
+    pub generic: Option<str>
 }
 
 @derive(std.Json, Eq)
@@ -118,9 +122,6 @@ pub enum MathOp {
     IsInteger
 }
 
-@derive(std.Json, Eq, Copy)
-pub enum TextOp { Contains, StartsWith, EndsWith, Split }
-
 /// What happens to the errors no handler names.
 @derive(std.Json, Eq)
 pub enum Rest { Pass, Cover { value: Expr } }
@@ -141,8 +142,13 @@ pub enum Kind {
     Index { of: Expr, at: Expr }
 
     Call { name: str, args: Vec<Expr> }
-    /// Runs the work passed in as a parameter.
-    Run { id: u64 }
+    /// A function of Blood: `.trim` is a method of the first argument, `std.text.join` a path.
+    /// It only looks at its arguments and gives a new value.
+    Native { path: str, takes: Vec<Type>, gives: Type, args: Vec<Expr> }
+    /// Runs the code passed in as a parameter.
+    Run { id: u64, args: Vec<Expr> }
+    /// Code for a parameter. It may run any number of times.
+    Lambda { params: Vec<Param>, body: Expr }
     Operation { service: str, name: str, args: Vec<Expr> }
 
     Not { of: Expr }
@@ -186,8 +192,6 @@ pub enum Kind {
     Length { of: Expr }
     /// UTF-16 units.
     TextLength { of: Expr }
-    JoinText { of: Expr, separator: Expr }
-    TextOp { op: TextOp, of: Expr, with: Expr }
 
     Print { text: Expr }
     Fail { error: Expr }

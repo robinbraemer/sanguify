@@ -1,9 +1,9 @@
 // Reads what an Effect program means: running an effect is a direct call, its requirements are services.
 import * as path from "node:path"
 import ts from "typescript"
-import { Code, isLambda } from "./code.ts"
+import { Code, isLambda, type Lambda, type Ready } from "./code.ts"
 import type { Expr, Function, Handler, Layer, Operation, Param, Program, Refusal, Service, Type } from "./model.ts"
-import { strip, Unsupported } from "./types.ts"
+import { Unsupported } from "./types.ts"
 
 const S = ts.SyntaxKind, F = ts.TypeFlags
 /** Combinators that take an effect, with the arguments understood besides it. More would be options, which are refused. */
@@ -11,8 +11,17 @@ const ARITY: Record<string, number> = {
   map: 1, flatMap: 1, andThen: 1, tap: 1, as: 1, asVoid: 0, catchTag: 2, catchTags: 1, catch: 1, orElseSucceed: 1, exit: 0, option: 0,
   ensuring: 1, retry: 1, repeat: 1, provide: 1, delay: 1, match: 1, zip: 1, race: 1, raceFirst: 1
 }
-/** An effect in the middle of a pipe: how to run it and its type so far. */
-interface Self { readonly run: () => Expr; readonly type: ts.Type }
+const isReady = (a: ts.Expression | Ready): a is Ready => "make" in a
+/** `.trim` or `library.slice(str, i64, i64) -> str`: methods, functions beside an entry, and what can't reach the system. */
+const NATIVE = /^(\.[a-z_0-9]+|library\.[a-z_0-9]+|std\.(?!sys|os|net|ffi|mem|tasks)[a-z_0-9]+(?:\.[A-Za-z_0-9]+)+)(?:\((.*)\) -> (.+))?$/
+/** A type as Blood writes it. */
+const spelled = (s: string): Type | undefined => {
+  const plain = ({ str: "Text", bool: "Bool", i64: { Number: { slot: 0 } }, f64: { Number: { slot: 1 } } } as const)[s], m = /^(Option|Vec)<(.+)>$/.exec(s), of = m && spelled(m[2]!)
+  // numbers inside a list have no kind of their own
+  return plain ?? (of && !JSON.stringify(of).includes("Number") ? m[1] === "Vec" ? { List: { of } } : { Option: { of } } : undefined)
+}
+/** `effect/Effect/mapError` for `Effect.mapError`, nothing for other packages. */
+const keyOf = (l: string): string | undefined => l.startsWith("js.") ? l.replaceAll(".", "/") : /^[A-Z]\w*\.\w+$/.test(l) ? `effect/${l.replace(".", "/")}` : undefined
 
 export class Reader extends Code {
   private functions = new Map<ts.Node, Function | Unsupported | string>()
@@ -20,7 +29,18 @@ export class Reader extends Code {
   private services = new Map<string, Service>()
   private names = new Set<string>(["main"])
   /** `const x = Effect..` is written out where it runs. */
-  private effects = new Map<ts.Symbol, ts.Expression>()
+  private effects = new Map<ts.Symbol, ts.Expression | Ready>()
+  /** Generic functions and those of the library, once for every use. */
+  private copies: Array<{ readonly d: ts.Node; readonly f: Function }> = []
+  private copied = new Map<string, string>()
+  private reading: Array<{ readonly text: string; readonly name: string }> = []
+  private depth = 0
+  /** The entries of the library the program needs. */
+  readonly used = new Set<string>()
+  /** The functions of Blood beside those entries. */
+  readonly natives = new Set<string>()
+
+  constructor(program: ts.Program, files: ReadonlyArray<ts.SourceFile>, private readonly entries: ReadonlyMap<string, ts.VariableDeclaration> = new Map()) { super(program, files) }
   /** `const stock = yield* Stock` */
   private aliases = new Map<ts.Symbol, string>()
 
@@ -29,12 +49,12 @@ export class Reader extends Code {
   private args3(t: ts.Type, at: ts.Node) { return this.kind(t) === "Effect" ? this.effectArgs(t, at) : this.no(at, "effect type") }
   private success(e: ts.Expression): ts.Type { return this.args3(this.t(e), e)[0] }
   private generator(e: ts.Expression): ts.FunctionExpression | undefined {
-    const x = strip(e), f = this.libCall(x) === "Effect.gen" ? (x as ts.CallExpression).arguments[0] : undefined
+    const x = this.strip(e), f = this.libCall(x) === "Effect.gen" ? (x as ts.CallExpression).arguments[0] : undefined
     return f && ts.isFunctionExpression(f) && (x as ts.CallExpression).arguments.length === 1 ? f : undefined
   }
 
   protected override run(e: ts.Expression): Expr {
-    const x = strip(e)
+    const x = this.strip(e)
     if (ts.isConditionalExpression(x)) return this.choose(x, x.condition, () => this.run(x.whenTrue), () => this.run(x.whenFalse))
     if (ts.isNewExpression(x)) return this.fail(x, x)
     const l = this.lib(x)
@@ -42,13 +62,15 @@ export class Reader extends Code {
     if (l) return this.no(x, l)
     if (ts.isIdentifier(x)) return this.runName(x)
     if (!ts.isCallExpression(x)) return this.no(x, "effect from an object")
+    const own = this.apply(x, this.t(x), (e) => this.run(e))
+    if (own) return own
     const g = this.generator(x)
     if (g) { const to = this.success(x); return this.nested(() => this.statements(g.body, g.body.statements, (r) => this.value(r, to))) }
     const cl = this.lib(x.expression)
     if (cl === "effect.pipe" || cl === "Function.pipe") return this.pipeline(x, x.arguments[0]!, x.arguments.slice(1), 1)
     if (cl) {
       const [mod, f] = cl.split(".") as [string, string], a = x.arguments, first = a[0]
-      if (mod === "Effect" && f in ARITY && first && this.isEffect(first) && !(["zip", "race", "raceFirst"].includes(f) && a.length < 2)) return this.combine(f, { run: () => this.run(first), type: this.t(first) }, a.slice(1), this.success(x), x)
+      if (mod === "Effect" && f in ARITY && first && this.isEffect(first) && !(["zip", "race", "raceFirst"].includes(f) && a.length < 2)) return this.combine(f, { make: () => this.run(first), type: this.t(first) }, a.slice(1), this.success(x), x)
       return this.make(mod, f, [...a], x)
     }
     const ty = () => this.type(this.success(x), x)
@@ -60,14 +82,15 @@ export class Reader extends Code {
       return this.no(x, `effect from .${m}()`)
     }
     const d = this.callee(x)
+    if (d && this.isGeneric(d)) return this.generic(d, x)
     if (d) { const args = this.arguments(this.checker.getResolvedSignature(x)!, x.arguments, x); return this.node(x, ty(), { Call: { name: this.need(d, x), args } }) }
     return this.no(x, "effect from a computed function")
   }
   private runName(x: ts.Identifier): Expr {
     const s = this.sym(x), written = s && this.effects.get(s)
-    if (written) return this.run(written)
+    if (written) return isReady(written) ? written.make() : this.run(written)
     const v = s && this.vars.get(s)
-    if (v) { const e = v(); if (typeof e.ty === "object" && "Action" in e.ty) return this.node(x, this.renewed(e.ty.Action.value), { Run: { id: (e.kind as { Var: { id: number } }).Var.id } }) }
+    if (v) { const e = v(); if (typeof e.ty === "object" && "Code" in e.ty && e.ty.Code.takes.length === 0) return this.node(x, this.renewed(e.ty.Code.value), { Run: { id: (e.kind as { Var: { id: number } }).Var.id, args: [] } }) }
     const d = s?.valueDeclaration
     if (d && ts.isVariableDeclaration(d) && this.inFiles(d) && ts.isSourceFile(d.parent.parent.parent)) return this.node(x, this.type(this.success(x), x), { Call: { name: this.need(d, x), args: [] } })
     return this.no(x, this.isEffect(x) ? `effect ${x.text}` : `yield* of ${this.show(this.t(x)).slice(0, 40)}`)
@@ -75,7 +98,7 @@ export class Reader extends Code {
   private fail(e: ts.Expression, at: ts.Node): Expr { return this.node(at, "Never", { Fail: { error: this.failure(e) } }) }
   /** Text and numbers get a record around them, Blood wants a name for every error. */
   private failure(e: ts.Expression): Expr {
-    const x = strip(e), t = this.t(x), text = this.isText(t)
+    const x = this.strip(e), t = this.t(x), text = this.isText(t)
     if (!text && !this.isNumber(t)) return this.value(x, t)
     const name = this.errors(t, x)[0]!.name
     return this.node(x, { Named: { name } }, { Record: { name, fields: [{ name: "error", value: this.value(x, t) }], base: null } })
@@ -85,18 +108,18 @@ export class Reader extends Code {
   private pipeline(x: ts.CallExpression, self: ts.Expression, fs: ReadonlyArray<ts.Expression>, skip: number): Expr {
     if (!this.isEffect(self)) return this.no(self, "pipe that starts with a plain value")
     const ps = this.checker.getResolvedSignature(x)?.getParameters() ?? []
-    let at: Self = { run: () => this.run(self), type: this.t(self) }
+    let at: Ready = { make: () => this.run(self), type: this.t(self) }
     fs.forEach((e, i) => {
-      const f = strip(e), before = at, p = ps[i + skip]
+      const f = this.strip(e), before = at, p = ps[i + skip]
       const l = ts.isCallExpression(f) ? this.lib(f.expression) : this.lib(f)
       if (!l) return this.no(f, "own function in a pipe")
       if (!l.startsWith("Effect.")) return this.no(f, l)
       const s = p && this.checker.getTypeOfSymbolAtLocation(p, x).getCallSignatures()[0], q = s?.getParameters()[0]
       const type = s?.getReturnType() ?? this.no(f, "pipe type"), from = i === 0 || !q ? before.type : this.checker.getTypeOfSymbolAtLocation(q, x)
-      const known = this.args3(type, f)[0]
-      at = { run: () => this.combine(l.slice(7), { run: before.run, type: from }, ts.isCallExpression(f) ? [...f.arguments] : [], known, f), type }
+      const known = this.args3(type, f)[0], name = l.slice(7), now = { make: before.make, type: from }, args = ts.isCallExpression(f) ? [...f.arguments] : []
+      at = { make: () => name in ARITY ? this.combine(name, now, args, known, f) : this.entry(`effect/Effect/${name}`, [now, ...args], type, f), type }
     })
-    return at.run()
+    return at.make()
   }
 
   private make(mod: string, f: string, a: ts.Expression[], x: ts.CallExpression): Expr {
@@ -106,7 +129,8 @@ export class Reader extends Code {
       return this.node(x, "Unit", { Print: { text: this.text(first!) } })
     }
     if (mod === "Ref") return this.ref(f, a, x)
-    if (mod !== "Effect") return this.no(x, `${mod}.${f}`)
+    const other = () => { const key = keyOf(`${mod}.${f}`); return key ? this.entry(key, a, this.t(x), x) : this.no(x, `${mod}.${f}`) }
+    if (mod !== "Effect") return other()
     if (!first && f !== "gen") return this.no(x, `Effect.${f} without arguments`)
     switch (f) {
       case "succeed": return this.value(first!, to())
@@ -117,7 +141,7 @@ export class Reader extends Code {
       case "sleep": return this.sleep(first!, x)
       case "forEach": return this.forEach(a, x)
       case "all": {
-        const xs = strip(first!), limit = this.together(a[1], ["concurrency"]), t = to()
+        const xs = this.strip(first!), limit = this.together(a[1], ["concurrency"]), t = to()
         if (!ts.isArrayLiteralExpression(xs) || xs.elements.some(ts.isSpreadElement) || xs.elements.length < 2) return this.no(x, "Effect.all of a computed collection")
         if (limit && limit !== "unbounded" && !(ts.isNumericLiteral(limit) && Number(limit.text) >= xs.elements.length)) return this.no(x, "Effect.all with fewer at a time than it has effects")
         const parts = xs.elements.map((e) => this.nested(() => this.run(e)))
@@ -125,18 +149,18 @@ export class Reader extends Code {
         return this.node(x, ty(), this.checker.isTupleType(t) ? { Tuple: { items: parts } } : { List: { items: parts.map((value) => ({ spread: false, value })) } })
       }
     }
-    return this.no(x, `Effect.${f}`)
+    return other()
   }
   private sleep(e: ts.Expression, at: ts.Node): Expr { return this.node(at, "Unit", { Sleep: { milliseconds: this.millis(e) } }) }
   private millis(e: ts.Expression): Expr {
-    const x = strip(e), s = ts.isStringLiteral(x) ? /^([\d.]+) (milli|second|minute|hour)s?$/.exec(x.text) : null
+    const x = this.strip(e), s = ts.isStringLiteral(x) ? /^([\d.]+) (milli|second|minute|hour)s?$/.exec(x.text) : null
     if (s) return this.number(x, Math.round(Number(s[1]) * { milli: 1, second: 1000, minute: 60000, hour: 3600000 }[s[2] as "milli"]))
     return this.isNumber(this.t(x)) ? this.num(x) : this.no(e, "duration")
   }
 
   /** A `Ref` is a variable of its own. */
   private ref(f: string, a: ts.Expression[], x: ts.CallExpression): Expr {
-    const r = strip(a[0] ?? x), v = ts.isIdentifier(r) ? this.vars.get(this.sym(r)!) : undefined
+    const r = this.strip(a[0] ?? x), v = ts.isIdentifier(r) ? this.vars.get(this.sym(r)!) : undefined
     if (!v || !ts.isIdentifier(r)) return this.no(x, "Ref that is not a local")
     const of = this.args(this.t(r))[0]!, set = (value: Expr) => this.node(x, "Unit", { Set: { place: v(), op: null, value } })
     const next = () => this.inline(a[1]!, [v], (e) => this.value(e, of))
@@ -151,12 +175,12 @@ export class Reader extends Code {
   }
 
   private option(o: ts.Expression | undefined, name: string, known: ReadonlyArray<string>): ts.Expression | undefined {
-    const x = o && strip(o)
+    const x = o && this.strip(o)
     if (!x) return undefined
     if (!ts.isObjectLiteralExpression(x)) return this.no(x, "computed options")
     for (const p of x.properties) if (!p.name || !known.includes(p.name.getText()) || !ts.isPropertyAssignment(p)) return this.no(p, `option ${p.name?.getText() ?? "spread"}`)
     const p = x.properties.find((q) => q.name?.getText() === name)
-    return p && ts.isPropertyAssignment(p) ? strip(p.initializer) : undefined
+    return p && ts.isPropertyAssignment(p) ? this.strip(p.initializer) : undefined
   }
   /** How many effects run at the same time, or nothing if it is one after the other. */
   private together(o: ts.Expression | undefined, known: ReadonlyArray<string>): ts.Expression | "unbounded" | undefined {
@@ -169,7 +193,7 @@ export class Reader extends Code {
     const [xs, f, options] = a, known = ["concurrency", "discard"], d = this.option(options, "discard", known), discard = d?.kind === S.TrueKeyword
     if (!xs || !f || a.length > 3) return this.no(x, "Effect.forEach with these arguments")
     if (d && !discard && d.kind !== S.FalseKeyword) return this.no(d, "computed discard")
-    const limit = this.together(options, known), t = this.t(xs), step = strip(f)
+    const limit = this.together(options, known), t = this.t(xs), step = this.strip(f)
     if (this.kind(t) !== "Array") return this.no(x, "Effect.forEach over a non-array")
     if (isLambda(step) && step.parameters.length > 1) return this.no(x, "Effect.forEach with an index")
     const of = this.value(xs, t), bind = this.given(f, 0, "x", this.type(this.args(t)[0]!, x)), body = this.inline(f, [bind], (e) => this.run(e))
@@ -178,9 +202,8 @@ export class Reader extends Code {
     return this.node(x, ty, discard ? { Each: { bind, of, body } } : { Map: { of, bind, body } })
   }
 
-  private combine(f: string, self: Self, a: ts.Expression[], to: ts.Type, at: ts.Expression): Expr {
-    const arity = ARITY[f]
-    if (arity === undefined) return this.no(at, `Effect.${f}`)
+  private combine(f: string, self: Ready, a: ts.Expression[], to: ts.Type, at: ts.Expression): Expr {
+    const arity = ARITY[f]!
     if (a.length > arity) return this.no(at, `Effect.${f} with options`)
     if (a.length < arity) return this.no(at, `Effect.${f} without arguments`)
     const [A, E] = this.args3(self.type, at), errors = this.errors(E, at), first = a[0]!, ty = () => this.type(to, at)
@@ -188,59 +211,59 @@ export class Reader extends Code {
     const attempt = (body: Expr, handlers: ReadonlyArray<Handler>, cover?: Expr) => this.node(at, ty(), { Attempt: { body, handlers, rest: cover ? { Cover: { value: cover } } : "Pass" } })
     /** `let v = self` and what follows from it. */
     const then = (g: ts.Expression, body: (e: ts.Expression) => Expr): Expr => this.nested(() => {
-      const x = strip(g)
+      const x = this.strip(g)
       if (unit || (isLambda(x) && x.parameters.length === 0)) {
         if (isLambda(x) && x.parameters.length > 0) return this.no(x, "parameter without a value")
-        return this.block(at, [self.run(), this.inline(g, [], body)])
+        return this.block(at, [self.make(), this.inline(g, [], body)])
       }
-      const v = this.given(g, 0, "value", this.type(A, at)), now = self.run()
+      const v = this.given(g, 0, "value", this.type(A, at)), now = self.make()
       return this.block(at, [this.let(at, v, now), this.inline(g, [v], body)])
     })
     switch (f) {
       case "map": return then(first, value)
       case "flatMap": return then(first, (e) => this.run(e))
       case "andThen": {
-        const g = strip(first)
-        if (this.isEffect(g)) return this.block(at, [self.run(), this.nested(() => this.run(g))])
+        const g = this.strip(first)
+        if (this.isEffect(g)) return this.block(at, [self.make(), this.nested(() => this.run(g))])
         if (!isLambda(g)) return this.no(g, "andThen with a plain value")
         return then(g, (e) => this.isEffect(e) ? this.run(e) : value(e))
       }
       case "tap": return this.nested(() => {
-        const g = strip(first), run = (e: ts.Expression) => this.isEffect(e) ? this.run(e) : this.no(e, "tap with a plain value")
-        if (unit) return this.block(at, [self.run(), this.isEffect(g) ? this.run(g) : this.inline(g, [], run), this.unit(at)])
-        const v = this.given(g, 0, "value", this.type(A, at)), now = self.run()
+        const g = this.strip(first), run = (e: ts.Expression) => this.isEffect(e) ? this.run(e) : this.no(e, "tap with a plain value")
+        if (unit) return this.block(at, [self.make(), this.isEffect(g) ? this.run(g) : this.inline(g, [], run), this.unit(at)])
+        const v = this.given(g, 0, "value", this.type(A, at)), now = self.make()
         return this.block(at, [this.let(at, v, now), this.isEffect(g) ? this.run(g) : this.inline(g, [v], run), this.use(at, v)])
       })
-      case "as": { const now = self.run(); return this.block(at, [now, value(first)]) }
-      case "asVoid": return this.block(at, [self.run(), this.unit(at)])
-      case "zip": { const left = self.run(); return this.node(at, ty(), { Tuple: { items: [left, this.run(first)] } }) }
+      case "as": { const now = self.make(); return this.block(at, [now, value(first)]) }
+      case "asVoid": return this.block(at, [self.make(), this.unit(at)])
+      case "zip": { const left = self.make(); return this.node(at, ty(), { Tuple: { items: [left, this.run(first)] } }) }
       case "race": case "raceFirst": {
         // Effect reports the error that came first in time, Blood the one that comes first in the code
         if (f === "race" && (errors.length > 0 || this.errors(this.args3(this.t(first), first)[1], at).length > 0)) return this.no(at, "Effect.race with an effect that can fail")
-        const one = this.nested(self.run)
+        const one = this.nested(self.make)
         return this.node(at, ty(), { Race: { first: one, second: this.nested(() => this.run(first)) } })
       }
-      case "ensuring": { const body = self.run(); return this.node(at, body.ty, { Finally: { action: this.nested(() => this.run(first)), body } }) }
+      case "ensuring": { const body = self.make(); return this.node(at, body.ty, { Finally: { action: this.nested(() => this.run(first)), body } }) }
       case "exit": {
         if (errors.length > 1) return this.no(at, "exit with several error types")
-        const ok = this.node(at, ty(), { Ok: { value: self.run() } })
+        const ok = this.node(at, ty(), { Ok: { value: self.make() } })
         return errors.length === 0 ? ok : attempt(ok, errors.map(({ name }) => { const bind = this.param("error", { Named: { name } }); return { error: name, bind, body: this.node(at, ty(), { Err: { value: this.use(at, bind) } }) } }))
       }
-      case "option": { const some = this.node(at, ty(), { Some: { value: self.run() } }); return errors.length === 0 ? some : attempt(some, [], this.node(at, ty(), "None")) }
-      case "orElseSucceed": { const now = self.run(); return errors.length === 0 ? now : attempt(now, [], this.inline(first, [], value)) }
+      case "option": { const some = this.node(at, ty(), { Some: { value: self.make() } }); return errors.length === 0 ? some : attempt(some, [], this.node(at, ty(), "None")) }
+      case "orElseSucceed": { const now = self.make(); return errors.length === 0 ? now : attempt(now, [], this.inline(first, [], value)) }
       case "catchTag": {
-        const tag = strip(first)
+        const tag = this.strip(first)
         if (!ts.isStringLiteral(tag)) return this.no(at, "catchTag with a computed tag")
-        return attempt(self.run(), [this.handler(errors, tag.text, a[1]!, at, (e) => this.run(e))])
+        return attempt(self.make(), [this.handler(errors, tag.text, a[1]!, at, (e) => this.run(e))])
       }
       case "catchTags": {
-        const o = strip(first)
+        const o = this.strip(first)
         if (!ts.isObjectLiteralExpression(o)) return this.no(at, "catchTags with computed handlers")
-        const now = self.run()
+        const now = self.make()
         return attempt(now, o.properties.map((p) => ts.isPropertyAssignment(p) ? this.handler(errors, p.name.getText(), p.initializer, at, (e) => this.run(e)) : this.no(p, "handler")))
       }
       case "catch": {
-        const now = self.run(), g = strip(first)
+        const now = self.make(), g = this.strip(first)
         if (errors.length === 0) return now
         if (isLambda(g) && g.parameters.length === 0) return attempt(now, [], this.inline(g, [], (e) => this.run(e)))
         return errors.length > 1 ? this.no(at, "Effect.catch over several error types") : attempt(now, [this.handler(errors, undefined, g, at, (e) => this.run(e))])
@@ -251,22 +274,22 @@ export class Reader extends Code {
         const body = then(ok, value)
         return attempt(body, [this.handler(errors, undefined, bad, at, value)])
       }
-      case "retry": { const times = this.times(first, true); return this.node(at, ty(), { Retry: { times, body: self.run() } }) }
+      case "retry": { const times = this.times(first, true); return this.node(at, ty(), { Retry: { times, body: self.make() } }) }
       case "repeat": return this.nested(() => {
         const to = this.times(first, false), n = () => this.type(this.checker.getNumberType(), at), i = this.param("i", n()), zero = this.number(at, 0)
         const count = (body: Expr) => this.node(at, "Unit", { Count: { bind: i, from: zero, to, last: false, body } })
-        if (unit) { const now = self.run(); return this.block(at, [now, count(self.run()), this.unit(at)]) }
-        const last = this.param("last", this.type(A, at)), now = self.run()
-        return this.block(at, [this.let(at, last, now), count(this.node(at, "Unit", { Set: { place: this.use(at, last), op: null, value: self.run() } })), this.use(at, last)])
+        if (unit) { const now = self.make(); return this.block(at, [now, count(self.make()), this.unit(at)]) }
+        const last = this.param("last", this.type(A, at)), now = self.make()
+        return this.block(at, [this.let(at, last, now), count(this.node(at, "Unit", { Set: { place: this.use(at, last), op: null, value: self.make() } })), this.use(at, last)])
       })
-      case "delay": { const wait = this.sleep(first, at); return this.block(at, [wait, self.run()]) }
-      case "provide": { const layers = this.layerNames(first), body = self.run(); return this.node(at, body.ty, { Provide: { layers, body } }) }
+      case "delay": { const wait = this.sleep(first, at); return this.block(at, [wait, self.make()]) }
+      case "provide": { const layers = this.layerNames(first), body = self.make(); return this.node(at, body.ty, { Provide: { layers, body } }) }
     }
     return this.no(at, `Effect.${f}`)
   }
   private handler(errors: ReadonlyArray<{ readonly name: string; readonly type: ts.Type }>, tag: string | undefined, f: ts.Expression, at: ts.Node, body: (e: ts.Expression) => Expr): Handler {
     const e = errors.find((x) => tag === undefined || this.tag(x.type) === tag) ?? this.no(at, `error ${tag}`)
-    const bind = this.given(f, 0, "error", { Named: { name: e.name } }), x = strip(f)
+    const bind = this.given(f, 0, "error", { Named: { name: e.name } }), x = this.strip(f)
     if (!this.isText(e.type) && !this.isNumber(e.type)) return { error: e.name, bind, body: this.inline(f, isLambda(x) && x.parameters.length === 0 ? [] : [bind], body) }
     // plain text or a number sits in the record around it
     if (!isLambda(x)) return this.no(x, "handler passed by name")
@@ -275,21 +298,27 @@ export class Reader extends Code {
   }
   /** Repeating with a schedule gives the schedule's output instead of the effect's, so only retry takes one. */
   private times(e: ts.Expression, schedule: boolean): Expr {
-    const x = strip(e)
+    const x = this.strip(e)
     if (schedule && this.libCall(x) === "Schedule.recurs") return this.num((x as ts.CallExpression).arguments[0]!)
     if (!ts.isObjectLiteralExpression(x) || x.properties.length !== 1 || x.properties[0]!.name?.getText() !== "times") return this.no(x, "schedule")
     return this.num(this.option(x, "times", ["times"])!)
   }
   protected override effectArg(a: ts.Expression, p: ts.Type, at: ts.Node): Expr {
-    const body = this.nested(() => this.run(a))
-    if (this.errors(this.effectArgs(p, at)[1], at).length > 1) return this.no(at, "effect parameter with several error types")
-    return body
+    return this.node(at, this.code(p, at), { Lambda: { params: [], body: this.nested(() => this.run(a)) } })
+  }
+  protected override lambda(a: ts.Expression, p: ts.Type, at: ts.Node): Expr {
+    const x = this.strip(a), ty = this.code(p, at), s = this.actual(p).getCallSignatures()[0]!, r = s.getReturnType()
+    if (ts.isIdentifier(x) && this.vars.has(this.sym(x)!)) return this.vars.get(this.sym(x)!)!()
+    const params = s.getParameters().map((q, i) => this.given(x, i, q.name, this.type(this.checker.getTypeOfSymbol(q), at)))
+    const body = this.nested(() => this.inline(x, params, (e) => this.kind(r) === "Effect" ? this.run(e) : this.isUnit(r) ? this.effect(e) : this.value(e, r)))
+    return this.node(at, ty, { Lambda: { params, body } })
   }
 
   // ---------------------------------------------------------------- library functions on values
 
   protected override library(l: string, x: ts.CallExpression, want: ts.Type): Expr {
     const a = x.arguments
+    if (l === "transfuse.blood" && this.inLibrary(x)) return this.native(x, this.t(x))
     if (l === "pipe") return this.optionPipe((x.expression as ts.PropertyAccessExpression).expression, a, x, 0)
     if (l === "Function.pipe" || l === "effect.pipe") return this.optionPipe(a[0]!, a.slice(1), x, 1)
     if (l.startsWith("Option.")) {
@@ -300,9 +329,8 @@ export class Reader extends Code {
         const value = this.value(a[0]!, of && !(of.flags & (F.Never | F.TypeParameter)) ? of : this.optionArg(t))
         return this.node(x, { Option: { of: this.renewed(value.ty) } }, { Some: { value } })
       }
-      if (!a[0]) return this.no(x, l)
-      const self = a[0]
-      return this.onOption(f, { value: () => this.value(self, this.t(self)), type: this.t(self) }, a.slice(1), t, x)
+      const self = a[0], done = self && this.onOption(f, { make: () => this.value(self, this.t(self)), type: this.t(self) }, a.slice(1), t, x)
+      if (done) return done
     }
     if ((l === "Exit.succeed" || l === "Exit.fail") && a.length === 1) {
       const t = this.kind(want) === "Exit" ? want : this.t(x), ty = this.type(t, x)
@@ -312,23 +340,26 @@ export class Reader extends Code {
       const of = this.value(a[0]!, this.t(a[0]!)), r = of.ty as { Result: { value: Type; error: Type } }, yes = l === "Exit.isSuccess"
       return this.node(x, "Bool", { Match: { of, arms: [{ pattern: { Ok: { bind: this.param("value", r.Result.value) } }, body: this.bool(x, yes) }, { pattern: { Err: { bind: this.param("error", r.Result.error) } }, body: this.bool(x, !yes) }] } })
     }
-    return this.no(x, l)
+    const key = keyOf(l)
+    return key ? this.entry(key, a, this.t(x), x) : this.no(x, l)
   }
+  /** A pipe of plain values. */
   private optionPipe(self: ts.Expression, fs: ReadonlyArray<ts.Expression>, x: ts.CallExpression, skip: number): Expr {
     const ps = this.checker.getResolvedSignature(x)?.getParameters() ?? []
-    let at = { value: () => this.value(self, this.t(self)), type: this.t(self) }
+    let at: Ready = { make: () => this.value(self, this.t(self)), type: this.t(self) }
     fs.forEach((e, i) => {
-      const f = strip(e), before = at, p = ps[i + skip], l = ts.isCallExpression(f) ? this.lib(f.expression) : this.lib(f)
+      const f = this.strip(e), before = at, p = ps[i + skip], l = ts.isCallExpression(f) ? this.lib(f.expression) : this.lib(f)
       if (!l) return this.no(f, "own function in a pipe")
-      if (!l.startsWith("Option.")) return this.no(f, l)
+      const key = keyOf(l) ?? this.no(f, l), args = ts.isCallExpression(f) ? f.arguments : []
       const s = p && this.checker.getTypeOfSymbolAtLocation(p, x).getCallSignatures()[0], type = s?.getReturnType() ?? this.no(f, "pipe type")
-      at = { value: () => this.onOption(l.slice(7), before, ts.isCallExpression(f) ? f.arguments : [], type, f), type }
+      at = { make: () => (l.startsWith("Option.") ? this.onOption(l.slice(7), before, args, type, f) : undefined) ?? this.entry(key, [before, ...args], type, f), type }
     })
-    return at.value()
+    return at.make()
   }
-  private onOption(f: string, self: { value: () => Expr; type: ts.Type }, a: ReadonlyArray<ts.Expression>, to: ts.Type, at: ts.Expression): Expr {
-    if (this.kind(self.type) !== "Option") return this.no(at, `Option.${f} here`)
-    const of = self.value(), some = () => (of.ty as { Option: { of: Type } }).Option.of, first = a[0]
+  /** What the core has words for, or nothing. */
+  private onOption(f: string, self: Ready, a: ReadonlyArray<ts.Expression>, to: ts.Type, at: ts.Expression): Expr | undefined {
+    if (this.kind(self.type) !== "Option" || !["isSome", "isNone", "getOrElse", "map", "flatMap", "match"].includes(f)) return undefined
+    const of = self.make(), some = () => (of.ty as { Option: { of: Type } }).Option.of, first = a[0]
     const match = (ty: Type, bind: Param, there: Expr, gone: Expr) => this.node(at, ty, { Match: { of, arms: [{ pattern: { Some: { bind } }, body: there }, { pattern: "None", body: gone }] } })
     if (f === "isSome" || f === "isNone") return match("Bool", this.param("value", some()), this.bool(at, f === "isSome"), this.bool(at, f !== "isSome"))
     if (f === "getOrElse" && first && a.length === 1) return this.node(at, this.type(to, at), { Default: { of, other: this.inline(first, [], (e) => this.value(e, to)) } })
@@ -344,6 +375,155 @@ export class Reader extends Code {
       return match(this.type(to, at), bind, body, this.inline(gone, [], (e) => this.value(e, to)))
     }
     return this.no(at, `Option.${f}`)
+  }
+
+  /**
+   * Converts a call with an entry: a function that says the same in TypeScript the converter knows. Effects
+   * and short functions are read in place, with the arguments where the parameters are. The rest is called.
+   */
+  protected override entry(key: string, args: ReadonlyArray<ts.Expression | Ready>, to: ts.Type, at: ts.Expression): Expr {
+    const short = key.startsWith("js/global/") ? key.slice(10) : key.split("/").slice(1).join("."), d = this.entries.get(key)
+    if (!d) return this.unknown(key, short, args, to, at)
+    const f = d.initializer as Lambda, types = new Map<ts.Type, ts.Type>(), raw = (n: ts.Node) => this.checker.getTypeAtLocation(n)
+    if (args.length > f.parameters.length || args.some((a) => !isReady(a) && ts.isSpreadElement(a))) return this.no(at, `${short} with these arguments`)
+    args.forEach((a, i) => this.learn(raw(f.parameters[i]!), isReady(a) ? a.type : this.t(a), types))
+    const back = this.checker.getSignatureFromDeclaration(f)!.getReturnType()
+    this.learn(back, to, types)
+    this.used.add(key)
+    if (this.kind(back) === "Effect" || this.isShort(f, args)) return this.inPlace(f, args, types, to, at, short)
+    // a default may use the arguments before it, as in `end = xs.length`
+    const early: Expr[] = [], old = this.stands, stands = new Map(old), defaults = f.parameters.slice(args.length).flatMap((p) => p.initializer ?? [])
+    const mentions = (n: ts.Node, s: ts.Symbol): boolean => ts.isIdentifier(n) && this.sym(n) === s || (ts.forEachChild(n, (c) => mentions(c, s) || undefined) ?? false)
+    return this.nested(() => {
+      const call = this.copy(d, f, types, (p, i, t) => {
+        const a = args[i], s = this.sym(p.name)!
+        if (!a) { this.stands = stands; try { return this.argument(undefined, t, p.initializer, at) } finally { this.stands = old } }
+        const value = isReady(a) ? a.make() : this.argument(a, t, undefined, at)
+        if (!defaults.some((e) => mentions(e, s))) return value
+        if (!isReady(a) && this.isSimple(a)) { stands.set(s, a); return value }
+        const v = this.param((p.name as ts.Identifier).text, this.type(t, p))
+        early.push(this.let(at, v, value))
+        this.vars.set(s, () => this.use(at, v))
+        return this.use(at, v)
+      }, to, at)
+      return early.length > 0 ? this.block(at, [...early, call]) : call
+    })
+  }
+  /** Nothing in the library for this call. An entry only helps if its types can be converted. */
+  private unknown(key: string, short: string, args: ReadonlyArray<ts.Expression | Ready>, to: ts.Type, at: ts.Expression): never {
+    try {
+      for (const t of [to, ...args.map((a) => isReady(a) ? a.type : this.t(a))]) if (this.kind(t) === "Effect" || this.isFunction(t)) this.code(t, at); else this.type(t, at)
+    } catch (e) { if (e instanceof Unsupported) return this.no(at, `${short}: ${e.why}`); throw e }
+    const f = at.getSourceFile()
+    throw new Unsupported(f, f.getLineAndCharacterOfPosition(at.getStart()).line + 1, `${short} has no entry in the library`, key)
+  }
+  private inLibrary(n: ts.Node): boolean { const f = n.getSourceFile(); return [...this.entries.values()].some((d) => d.getSourceFile() === f) }
+  /** `blood(".trim", s)`: a function of Blood itself. */
+  private native(x: ts.CallExpression, to: ts.Type): Expr {
+    const [name, ...args] = x.arguments, m = (name && ts.isStringLiteral(name) ? NATIVE.exec(name.text) : null) ?? this.no(x, "this function of Blood"), path = m[1]!
+    if (path.startsWith(".") && args.length === 0) return this.no(x, "a method without a value")
+    const given = args.map((a) => this.value(a, this.t(a))), ty = this.type(to, x), known = (s: string) => spelled(s.trim()) ?? this.no(x, `type ${s.trim()} of a function of Blood`)
+    const takes = m[3] === undefined ? given.map((e) => e.ty) : m[2] ? m[2].split(",").map(known) : [], gives = m[3] === undefined ? ty : known(m[3])
+    if (takes.length !== given.length) return this.no(x, "number of arguments for a function of Blood")
+    if (m[3] === undefined && JSON.stringify([gives, takes]).includes('"Number"')) return this.no(x, "a number for a function of Blood, which has several kinds: write its types, as in `library.slice(str, i64, i64) -> str`")
+    if (path.startsWith("library.")) this.natives.add(path.slice(8))
+    return this.node(x, ty, { Native: { path, takes, gives, args: given } })
+  }
+  /** May the arguments stand where the parameters are, without running twice or in another order? */
+  private isShort(f: Lambda, args: ReadonlyArray<ts.Expression | Ready>): boolean {
+    if (ts.isBlock(f.body)) return false
+    const names = f.parameters.map((p) => this.sym(p.name)), costly = args.flatMap((a, i) => !isReady(a) && this.isSimple(a) ? [] : [names[i]])
+    const seen: Array<ts.Symbol | undefined> = []
+    const visit = (n: ts.Node, sure: boolean): void => {
+      const s = ts.isIdentifier(n) ? this.sym(n) : undefined
+      if (s && costly.includes(s)) seen.push(sure ? s : undefined)
+      ts.forEachChild(n, (c) => visit(c, sure && !isLambda(n) && !(ts.isConditionalExpression(n) && c !== n.condition) && !(ts.isBinaryExpression(n) && c === n.right && [S.AmpersandAmpersandToken, S.BarBarToken, S.QuestionQuestionToken].includes(n.operatorToken.kind))))
+    }
+    visit(f.body, true)
+    return costly.length === seen.length && costly.every((s, i) => seen[i] === s)
+  }
+  /** Can this be written down any number of times? */
+  private isSimple(e: ts.Expression): boolean {
+    const x = this.strip(e)
+    return isLambda(x) || ts.isLiteralExpression(x) || x.kind === S.TrueKeyword || x.kind === S.FalseKeyword || this.isEffect(x) || this.isFunction(this.t(x)) || this.constant(x)
+      || ts.isObjectLiteralExpression(x) && x.properties.every((p) => ts.isPropertyAssignment(p) && this.isSimple(p.initializer))
+  }
+  private inPlace(f: Lambda, args: ReadonlyArray<ts.Expression | Ready>, types: ReadonlyMap<ts.Type, ts.Type>, to: ts.Type, at: ts.Expression, short: string): Expr {
+    if (this.depth > 40) return this.no(at, `${short}: entry that needs itself`)
+    const old = [this.stands, this.effects, this.bound, this.shapes, this.site] as const, effect = this.kind(to) === "Effect", brief = !effect && this.isShort(f, args)
+    const steps: Expr[] = [], stands = new Map(this.stands), effects = new Map(this.effects)
+    this.depth++
+    try {
+      return this.nested(() => {
+        this.bound = new Map([...this.bound, ...types]); this.shapes = new Map(); this.site ??= at
+        f.parameters.forEach((p, i) => {
+          const a = args[i], s = this.sym(p.name) ?? this.no(p, "destructured parameter")
+          if (!a) {
+            if (p.initializer) stands.set(s, p.initializer)
+            else if (p.questionToken) this.vars.set(s, () => this.node(p, this.type(this.t(p), p), "None"))
+            else return this.no(at, `${short} without all arguments`)
+          } else if (isReady(a) && this.kind(a.type) === "Effect") effects.set(s, a)
+          else if (!isReady(a) && this.isSimple(a)) stands.set(s, a)
+          else {
+            const t = this.t(p), make = () => isReady(a) ? a.make() : this.value(a, t)
+            if (brief) { this.vars.set(s, make); return }
+            const v = this.param((p.name as ts.Identifier).text, this.type(t, p))
+            steps.push(this.let(at, v, make()))
+            this.vars.set(s, () => this.use(p, v))
+          }
+        })
+        this.stands = stands; this.effects = effects
+        const end = (e: ts.Expression) => effect ? this.run(e) : this.value(e, to)
+        const e = ts.isBlock(f.body) ? this.statements(f.body, f.body.statements, end) : end(f.body)
+        return steps.length > 0 ? this.block(at, [...steps, e]) : e
+      })
+    } catch (e) {
+      // a problem inside the entry is one of this call
+      if (e instanceof Unsupported && e.at === f.getSourceFile() && e.at !== at.getSourceFile()) { this.site = old[4]; return this.again(at, `${short}: ${e.why}`, e.missing) }
+      throw e
+    } finally { [this.stands, this.effects, this.bound, this.shapes, this.site] = old; this.depth-- }
+  }
+  private again(at: ts.Node, why: string, missing: string | undefined): never {
+    const f = at.getSourceFile()
+    throw new Unsupported(f, f.getLineAndCharacterOfPosition(at.getStart()).line + 1, why, missing)
+  }
+
+  private isGeneric(d: ts.Node): boolean { return this.typeParameters(d).length > 0 || d.getSourceFile() !== this.files[0] }
+  /** A call of a generic function of the program: Blood gets one function for the types it is called with. */
+  protected override generic(d: ts.Node, x: ts.CallExpression): Expr {
+    const f = (ts.isVariableDeclaration(d) ? this.strip(d.initializer!) : d) as Lambda, s = this.checker.getResolvedSignature(x)!, types = new Map<ts.Type, ts.Type>(), own = this.checker.getSignatureFromDeclaration(f)!
+    if (!isLambda(f) && !ts.isFunctionDeclaration(f)) return this.no(x, "generic function")
+    const ps = s.getParameters()
+    if (x.arguments.some(ts.isSpreadElement) || x.arguments.length > ps.length) return this.no(x, "arguments")
+    ps.forEach((p, i) => this.learn(this.checker.getTypeAtLocation(f.parameters[i]!), this.checker.getTypeOfSymbolAtLocation(p, x), types))
+    this.learn(own.getReturnType(), s.getReturnType(), types)
+    return this.copy(d, f, types, (p, i, t) => this.argument(x.arguments[i], t, p.initializer, x), this.t(x), x)
+  }
+  /** Reads a function with these types and calls it. The core writes equal copies once. */
+  private copy(d: ts.Node, f: Lambda, types: ReadonlyMap<ts.Type, ts.Type>, give: (p: ts.ParameterDeclaration, i: number, t: ts.Type) => Expr, to: ts.Type, at: ts.Expression): Expr {
+    const old = [this.bound, this.shapes] as const
+    this.bound = new Map([...this.bound, ...types]); this.shapes = new Map()
+    try {
+      const missing = this.typeParameters(d).find((p) => !this.bound.has(this.checker.getTypeAtLocation(p)))
+      if (missing) return this.no(at, `type ${missing.name.text} of this call`)
+      const args = f.parameters.map((p, i) => give(p, i, this.t(p))), [A] = this.kind(to) === "Effect" ? this.args3(to, at) : [to]
+      const base = (d as ts.VariableDeclaration).name.getText()
+      const text = `${path.basename(d.getSourceFile().fileName)}:${d.pos}:${JSON.stringify([...types.values()].map((t) => this.isFunction(t) ? this.code(t, at) : this.type(t, at)), (k, v) => k === "slot" ? 0 : v as unknown)}`
+      const name = this.reading.find((r) => r.text === text)?.name ?? this.copied.get(text) ?? this.makeCopy(d as ts.VariableDeclaration, base, text, at)
+      return this.node(at, this.type(A, at), { Call: { name, args } })
+    } finally { [this.bound, this.shapes] = old }
+  }
+  private makeCopy(d: ts.VariableDeclaration, base: string, text: string, at: ts.Node): string {
+    if (this.reading.length > 40) return this.no(at, "generic function that needs itself with ever new types")
+    const name = `${base}.${this.copies.length + this.reading.length + 1}`
+    this.reading.push({ text, name })
+    try {
+      const bound = this.bound, f = this.fresh(() => { this.bound = bound; return this.functionOf(d, name) })
+      this.copies.push({ d, f: { ...f, generic: text } })
+      // a number may be an integer for one caller and a float for the next
+      if (!JSON.stringify([f.params, f.result]).includes('"Number"')) this.copied.set(text, name)
+      return name
+    } finally { this.reading.pop() }
   }
 
   // ---------------------------------------------------------------- services and layers
@@ -386,11 +566,11 @@ export class Reader extends Code {
     return { tag, impl: of ? (impl as ts.CallExpression).arguments[0]! : impl }
   }
   private layerNames(e: ts.Expression): string[] {
-    const x = strip(e), l = this.libCall(x)
+    const x = this.strip(e), l = this.libCall(x)
     if (l === "Layer.merge" || l === "Layer.mergeAll") return (x as ts.CallExpression).arguments.flatMap((a) => this.layerNames(a))
     const d = ts.isIdentifier(x) ? this.sym(x)?.valueDeclaration : undefined
     if (d && ts.isVariableDeclaration(d) && this.inFiles(d) && d.initializer) {
-      const i = strip(d.initializer), parts = this.layerParts(i)
+      const i = this.strip(d.initializer), parts = this.layerParts(i)
       return parts ? [this.layer(d, i, parts)] : this.layerNames(i)
     }
     return this.no(e, "computed layer")
@@ -400,18 +580,18 @@ export class Reader extends Code {
     if (old) return typeof old === "string" ? old : old.name
     this.layers.set(d, name)
     try {
-      const tag = strip(parts.tag), impl = strip(parts.impl), c = this.sym(tag)?.valueDeclaration
+      const tag = this.strip(parts.tag), impl = this.strip(parts.impl), c = this.sym(tag)?.valueDeclaration
       if (!c || !ts.isClassDeclaration(c) || !ts.isObjectLiteralExpression(impl)) return this.no(x, "layer form")
       const service = this.service(c), declared = this.services.get(service)!, shape = this.checker.getContextualType(impl) ?? this.no(x, "layer form")
       if (impl.properties.length !== declared.operations.length) return this.no(impl, "layer with other members than its service")
       const operations = impl.properties.map((p): Function => {
-        const f = ts.isPropertyAssignment(p) ? strip(p.initializer) : undefined, at = declared.operations.find((o) => o.name === p.name?.getText())
+        const f = ts.isPropertyAssignment(p) ? this.strip(p.initializer) : undefined, at = declared.operations.find((o) => o.name === p.name?.getText())
         if (!f || !isLambda(f) || !at) return this.no(p, "layer member")
         const s = this.checker.getTypeOfSymbol(this.checker.getPropertyOfType(shape, at.name)!).getCallSignatures()[0]!, r = s.getReturnType()
         return this.fresh(() => {
           // the declared row counts; parameter names are the implementation's
           const params = at.params.map((q, i) => { const own = f.parameters[i]?.name; const v = this.param(own && ts.isIdentifier(own) ? own.text : `_${q.name}`, q.ty); if (own) this.bind(own, v); return v })
-          return { name: at.name, file: path.basename(p.getSourceFile().fileName), line: this.line(p), params, result: at.result, fails: at.fails, needs: [], constant: false, body: this.body(f, r) }
+          return { name: at.name, file: path.basename(p.getSourceFile().fileName), line: this.line(p), params, result: at.result, fails: at.fails, needs: [], constant: false, generic: null, body: this.body(f, r) }
         })
       })
       this.layers.set(d, { name, service, operations })
@@ -423,9 +603,9 @@ export class Reader extends Code {
 
   /** Reads with nothing known from the outside. */
   private fresh<A>(f: () => A): A {
-    const old = [this.vars, this.known, this.top, this.effects, this.aliases] as const
-    this.vars = new Map(); this.known = new Map(); this.top = true; this.effects = new Map(); this.aliases = new Map()
-    try { return f() } finally { [this.vars, this.known, this.top, this.effects, this.aliases] = old }
+    const old = [this.vars, this.known, this.top, this.effects, this.aliases, this.stands, this.bound, this.site] as const
+    this.vars = new Map(); this.known = new Map(); this.top = true; this.effects = new Map(); this.aliases = new Map(); this.stands = new Map(); this.bound = new Map(); this.site = undefined
+    try { return f() } finally { [this.vars, this.known, this.top, this.effects, this.aliases, this.stands, this.bound, this.site] = old }
   }
   /** The code of a function whose return type is `r`. */
   private body(n: ts.ArrowFunction | ts.FunctionExpression | ts.FunctionDeclaration, r: ts.Type): Expr {
@@ -460,29 +640,32 @@ export class Reader extends Code {
     } catch (e) { if (e instanceof Unsupported) this.functions.set(d, e); throw e }
   }
   private functionOf(d: ts.FunctionDeclaration | ts.VariableDeclaration, name: string): Function {
-    const init = ts.isVariableDeclaration(d) ? strip(d.initializer!) : undefined, wrapped = this.effectFn(init)
-    const n = ts.isFunctionDeclaration(d) ? d : wrapped ?? init!, at = { name, file: path.basename(d.getSourceFile().fileName), line: this.line(d) }
+    const init = ts.isVariableDeclaration(d) ? this.strip(d.initializer!) : undefined, wrapped = this.effectFn(init)
+    const n = ts.isFunctionDeclaration(d) ? d : wrapped ?? init!, at = { name, file: path.basename(d.getSourceFile().fileName), line: this.line(d), generic: null }
     if (!ts.isArrowFunction(n) && !ts.isFunctionExpression(n) && !ts.isFunctionDeclaration(n)) {
       const t = this.t(d.name!), effect = this.isEffect(n), row = this.row(t, n)
       return { ...at, params: [], ...row, constant: !effect, body: effect ? this.whole(n) : this.value(n, t) }
     }
-    if (n.typeParameters) return this.no(n, "generic function")
+    if (n.typeParameters && this.bound.size === 0) return this.no(n, "generic function")
     if ((n.asteriskToken && !wrapped) || n.modifiers?.some((m) => m.kind === S.AsyncKeyword)) return this.no(n, "async or generator function")
     // with `Effect.fn` the effect type is on the wrapped function, not on the generator
     const r = wrapped ? this.t(init!).getCallSignatures()[0]!.getReturnType() : this.checker.getSignatureFromDeclaration(n)!.getReturnType(), row = this.row(r, n)
     const params = n.parameters.map((p) => {
-      if (!ts.isIdentifier(p.name) || p.dotDotDotToken || p.initializer) return this.no(p, "parameter form")
-      const t = this.t(p), v = this.param(p.name.text, this.kind(t) === "Effect" ? this.action(t, p) : this.type(t, p))
+      if (!ts.isIdentifier(p.name) || p.dotDotDotToken || p.initializer && !ts.isLiteralExpression(p.initializer) && !this.inLibrary(p)) return this.no(p, "parameter form")
+      const t = this.t(p), v = this.param(p.name.text, this.kind(t) === "Effect" || this.isFunction(t) ? this.code(t, p) : this.type(t, p))
       this.bind(p.name, v)
       return v
     })
     return { ...at, params, ...row, constant: false, body: this.body(n, r) }
   }
-  private action(t: ts.Type, p: ts.Node): Type {
-    const q = this.row(t, p)
-    if (q.needs.length > 0) return this.no(p, "effect parameter with requirements")
-    if (q.fails.length > 1) return this.no(p, "effect parameter with several error types")
-    return { Action: { value: q.result, errors: q.fails } }
+  /** The type of a parameter that is an effect or a function. */
+  private code(t0: ts.Type, p: ts.Node): Type {
+    const t = this.actual(t0), s = t.getCallSignatures()
+    if (s.length > 1 || s[0]?.typeParameters) return this.no(p, "overloaded or generic function as a value")
+    const q = this.row(s[0]?.getReturnType() ?? t, p), what = s[0] ? "function" : "effect"
+    if (q.needs.length > 0) return this.no(p, `${what} parameter with requirements`)
+    if (q.fails.length > 1) return this.no(p, `${what} parameter with several error types`)
+    return { Code: { takes: (s[0]?.getParameters() ?? []).map((x) => this.type(this.checker.getTypeOfSymbol(x), p)), value: q.result, errors: q.fails } }
   }
 
   protected override effectful(e: ts.Expression): Expr | undefined {
@@ -490,11 +673,11 @@ export class Reader extends Code {
     return this.run(e.expression)
   }
   protected override declare(d: ts.VariableDeclaration): Expr | undefined {
-    const i = d.initializer && strip(d.initializer)
+    const i = d.initializer && this.strip(d.initializer)
     if (!ts.isIdentifier(d.name)) return this.no(d, "destructuring")
     const s = this.sym(d.name)!, name = d.name.text
     if (i && ts.isYieldExpression(i) && i.expression) {
-      const x = strip(i.expression), c = ts.isIdentifier(x) ? this.sym(x)?.valueDeclaration : undefined
+      const x = this.strip(i.expression), c = ts.isIdentifier(x) ? this.sym(x)?.valueDeclaration : undefined
       if (c && ts.isClassDeclaration(c)) { this.aliases.set(s, this.service(c)); return undefined }
       if (this.libCall(x) === "Ref.make") {
         const of = this.args(this.t(d.name))[0]!, value = this.value((x as ts.CallExpression).arguments[0]!, of), v = this.param(name, this.type(of, d))
@@ -533,7 +716,8 @@ export class Reader extends Code {
     const guard = <A>(within: string, f: () => A): A | undefined => {
       try { return f() } catch (e) {
         if (!(e instanceof Unsupported)) throw e
-        refused.set(`${e.file}:${e.line}:${e.why}:${all ? within : ""}`, { file: e.file, line: e.line, why: e.why, within })
+        const { line, why, missing } = e, file = path.basename(e.at.fileName)
+        refused.set(`${file}:${line}:${why}:${all ? within : ""}`, { file, line, why, within, ...(missing ? { missing } : {}) })
         return undefined
       }
     }
@@ -542,12 +726,15 @@ export class Reader extends Code {
     // reading stops at the first problem of a function, the other functions may have more
     const more = refused.size > 0 ? this.reached(file, last) : new Set<ts.Node>()
     for (const s of file.statements) for (const d of ts.isFunctionDeclaration(s) ? [s] : ts.isVariableStatement(s) ? s.declarationList.declarations : []) {
-      if (!all && last.length > 0 && !more.has(d) || !d.name || !ts.isIdentifier(d.name)) continue
-      const id = d.name.text, init = ts.isVariableDeclaration(d) && d.initializer ? strip(d.initializer) : undefined, parts = init && this.layerParts(init)
+      if (!all && (last.length > 0 && !more.has(d) || this.typeParameters(d).length > 0) || !d.name || !ts.isIdentifier(d.name)) continue
+      // the file of an entry is converted for its proof
+      if ([...this.entries.values()].includes(d as ts.VariableDeclaration)) continue
+      const id = d.name.text, init = ts.isVariableDeclaration(d) && d.initializer ? this.strip(d.initializer) : undefined, parts = init && this.layerParts(init)
       if (parts) guard(id, () => { this.layer(d as ts.VariableDeclaration, init, parts); layerOf.set((this.layers.get(d) as Layer).service, id) })
       else if (ts.isFunctionDeclaration(d) || init && (isLambda(init) || this.effectFn(init))) guard(id, () => this.need(d, d))
     }
-    const order = [...this.functions].flatMap(([d, f]) => typeof f === "object" && !(f instanceof Unsupported) ? [{ d, f }] : []).sort((a, b) => a.d.pos - b.d.pos).map((x) => x.f)
+    const place = (d: ts.Node) => this.files.indexOf(d.getSourceFile())
+    const order = [...[...this.functions].flatMap(([d, f]) => typeof f === "object" && !(f instanceof Unsupported) ? [{ d, f }] : []), ...this.copies].sort((a, b) => place(a.d) - place(b.d) || a.d.pos - b.d.pos).map((x) => x.f)
     const program: Program = {
       name, native, types: [...this.decls.values()], services: [...this.services.values()], layers: [...this.layers.values()].flatMap((l) => typeof l === "string" ? [] : [l]),
       functions: main ? [...order, main] : order, next: this.next()
@@ -570,15 +757,22 @@ export class Reader extends Code {
       this.top = false
       const fails = new Set<string>()
       const steps = last.map((s) => {
-        const x = strip(s.expression), l = this.libCall(x)
+        const x = this.strip(s.expression), l = this.libCall(x)
         if (!l || !["Effect.runPromise", "Effect.runSync", "Effect.runFork"].includes(l)) return this.no(s, "top-level statement")
         const a = (x as ts.CallExpression).arguments[0]!
         for (const e of this.errors(this.args3(this.t(a), a)[1], a)) fails.add(e.name)
         return this.run(a)
       })
-      return { name: "main", file: path.basename(file.fileName), line: this.line(last[0]!), params: [], result: "Unit", fails: [...fails].sort(), needs: [], constant: false, body: this.block(file, [...steps, this.unit(last[0]!)]) }
+      return { name: "main", file: path.basename(file.fileName), line: this.line(last[0]!), params: [], result: "Unit", fails: [...fails].sort(), needs: [], constant: false, generic: null, body: this.block(file, [...steps, this.unit(last[0]!)]) }
     })
   }
+}
+
+/** The lines on which a piece of the model calls a function. */
+export const callsOf = (v: unknown, name: string, line = 0): ReadonlyArray<number> => {
+  if (typeof v !== "object" || v === null) return []
+  const x = v as { line?: number; Call?: { name: string } }, at = typeof x.line === "number" ? x.line : line
+  return [...(x.Call?.name === name ? [at] : []), ...Object.values(v).flatMap((y) => callsOf(y, name, at))]
 }
 
 /** What a piece of the model mentions. */

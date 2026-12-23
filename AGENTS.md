@@ -21,14 +21,17 @@ Everything below follows from three promises to the user:
 
 ```sh
 bun run check                         # types only
-bun run test                          # everything, needed before a commit
+bun run test                          # everything, needed before a commit; PART=1/3 runs a third of it
 bun run compare test/programs/pure.ts # one program, function by function
+bun run prove library/js/Array/at.ts  # entries of the library
 bun run fuzz --seed 7                 # 60 random functions
 ```
 
 ## Rules
 
 - **Start from a failing comparison.** To fix a bug or add a feature, first put the smallest TypeScript that shows it into `test/programs/`, then change the converter.
+- **A function belongs in the library, not in the converter.** `library/` has a file for each, with its proof, and grows through the people who use transfuse. `CONTRIBUTING.md` has the rules. The converter only gets what entries can't be built from. If an entry can't be written, find the building block that is missing and add that.
+- **What transfuse prints is read by agents.** A refusal says what to do next, so that nobody has to read this repository first.
 - **The original decides what is right.** Compare against TypeScript, never against what the output should probably be.
 - **A difference is a missing refusal.** The comparison is the safety net. What it catches has to be converted correctly or refused before it runs.
 - **Refuse what you don't handle.** That includes options and extra arguments: an ignored option is a wrong program. Add the case to `test/refused.ts`.
@@ -50,6 +53,7 @@ bun run fuzz --seed 7                 # 60 random functions
 - **One core for all languages.** It decides on numbers, borrowing and layout, and prints. Nothing in it knows the source language, and what the adapter hands over must fit more than one.
 - **Gaps instead of a stop.** Convert every function that can be converted and report all refusals at once. What an agent writes for a gap lives in a file of its own, survives the next conversion and is compared like the rest.
 - **A tree, not text.** The core builds a tree of Blood code and a printer lays it out. The tree is our own: the one in Blood's `compiler/syntax` has no `+=` or `..=`, because its parser rewrites them, and it can't be used without the whole compiler. Look again when Blood offers it as a package. Don't add code that inspects generated strings.
+- **A small core.** It has building blocks, not functions of some library. A generic function is read once for each use, and equal copies are written once.
 - **Blood wherever possible.** The core is Blood. The user's own `blood` builds it on first use, and it is kept until its source changes. Adapters should follow, talking to the checker as a separate process.
 
 ## Where JavaScript and Blood differ
@@ -61,6 +65,7 @@ These have all caused wrong results before:
 - `Math.floor` and its relatives give an integer only if their operand is certainly finite.
 - `Math.max` returns `NaN` if any argument is `NaN`. In Blood that is `std.f64.maximum`, not `std.num.max`.
 - `s.length` counts UTF-16 units, Blood's `len()` counts bytes.
+- `trim`, `split("")`, `toUpperCase` and `toLowerCase` exist in both and disagree about some characters.
 - Blood prints `5.0`, JavaScript prints `5`.
 
 ## Where Effect and Blood differ
@@ -76,6 +81,7 @@ These have all caused wrong results before:
 - Some things the compiler accepts but can't build: a function that calls itself through a closure (a method can), and a derived JSON reader for an enum with more than about 30 cases (write it by hand).
 - Blood is pre-alpha and changes. `blood guide TOPIC` describes the installed version.
 - A number without a typed neighbor needs a suffix: `4i64 % 3`, `0.5f64 > 0.5`.
+- A function that takes a closure needs `@inline` if that closure has closures of its own, and `@inline` allows only one place that runs it.
 - Closures can't be stored. Effects kept in a `const` are written out where they run, and passed effects become closure parameters.
 - `blood test --seeds N` runs only the random tests, plain `blood test` only 8 random cases. Run both.
 - `$` in a Blood string is written `$$`.

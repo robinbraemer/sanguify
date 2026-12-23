@@ -67,6 +67,41 @@ Services, layers and typed errors stay what they were. There is no JavaScript en
 - **It never guesses.** Code without an exact counterpart is refused with the file, the line and the reason. That is where your agent takes over.
 - **It costs no tokens** and gives the same result every time.
 
+## It learns from everyone who uses it
+
+No converter knows every function there is. When yours meets a new one, it tells your agent how to add it:
+
+```
+app.ts:12: Array.findLast has no entry in the library
+
+You can add what has no entry in the library yet. An entry is one small file, and this project can use it
+right away:
+
+  js/Array/findLast
+```
+
+An entry says in a few lines of TypeScript what the function does. Below that it calls the original, which is the proof:
+
+```ts
+export const find = <A>(xs: ReadonlyArray<A>, is: (a: A) => boolean): A | undefined => {
+  for (const a of xs) if (is(a)) return a
+  return undefined
+}
+
+export const over = (xs: ReadonlyArray<number>, limit: number): number | undefined => xs.find((x) => x > limit)
+```
+
+```
+$ transfuse prove library/js/Array/find.ts
+
+proven  js/Array/find
+  over: 326 inputs, all the same
+  named: 327 inputs, all the same
+  over: 334 inputs with fractions and NaN, all the same
+```
+
+Your project can use it at once. Share it, and the next one doesn't need to write it. [How to add an entry](CONTRIBUTING.md)
+
 ## How it works
 
 <picture>
@@ -87,13 +122,15 @@ Transfuse is young. It converts programs that live in one file and use Effect 4.
 | Services | `Context.Service`, `Layer.succeed`, `Layer.merge` | layers built by an effect |
 | Concurrency | `concurrency` on `all` and `forEach`, `raceFirst` and `race` if one side waits | fibers, `Deferred`, `Queue`, effects at the same time that print, share state, or wait and can fail |
 | State | `Ref`, local variables, arrays | `Map`, mutable globals, changing an object that has a second name |
-| Language | functions, records, tagged unions, optional fields, `Option` | generics, classes with methods, destructuring, `async` |
+| Language | functions, also generic ones and as arguments, records, tagged unions, optional fields, `Option` | functions kept in a variable or a record, classes with methods, destructuring, `async` |
+| Functions | what is in the [library](library), and what you add | |
 | Modules | one file | your other files, npm packages |
 
-Two things to know:
+Three things to know:
 
 - The example at the top is pure computation, where Effect's runtime costs the most. A program that mostly waits for a network or a disk gains far less.
 - Integers beyond 2^53 are exact in Blood, while JavaScript rounds them. One that outgrows 64 bits stops the program.
+- JavaScript can cut an emoji in half, for example with `slice`. Blood has no such text and stops the program there.
 
 ## Where this is going
 
@@ -109,12 +146,15 @@ Effect comes first because its types already say what a function needs and how i
 
 ```
 transfuse PROGRAM.ts [OUT_DIR]
+transfuse prove [--brief] ENTRY.ts...
 
   --native     format floats the way Blood does (1e17), not the way JavaScript does
   --no-check   only write the Blood code
 ```
 
 ## Contributing
+
+The quickest way to help is an [entry for the library](CONTRIBUTING.md). For the converter itself:
 
 ```sh
 bun install

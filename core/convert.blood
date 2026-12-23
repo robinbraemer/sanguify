@@ -6,12 +6,13 @@ const TASKS: str = "std.tasks.Tasks"
 
 pub fn convert(p: Program) -> Converted {
     let w = World.of(p)
-    let c = Writer { p: p.clone(), n: Numbers.decide(p, w), s: Sharing.of(p, w), names: names(p), w: w }
+    let c = Writer { p: p.clone(), n: Numbers.decide(p, w), s: Sharing.of(p, w), names: Map.new(), inline: inlined(p, w), w: w }
+    c.names = c.all_names()
     let extras = Extras.of(c)
     let out = Converted { text: "namespace ${p.name}\n", exact: false, refused: [], types: [c.decl(d) for d in p.types], functions: [], fields: [] }
     for d in p.types { for x in d.cases { for m in x.fields { out.fields.push(Renamed { name: m.name.clone(), blood: snake(m.name) }) } } }
     // where a function starts to number its own variables
-    let next = p.next + 2
+    let next = p.next
     let forks = false
     for d in p.types { out.text.push("\n${c.type_text(d)}") }
     for s in p.services { out.text.push("\n${c.service_text(s)}") }
@@ -22,7 +23,9 @@ pub fn convert(p: Program) -> Converted {
         for f in l.operations { out.text.push(c.function_text(f, l.name, 1, false, false, [], next, mut out)) }
         out.text.push("}\n")
     }
+    let written: Set<str> = Set.new()
     for f in p.functions {
+        if !written.insert((c.names.lookup(f.name) ?? f.name).clone()) { continue }
         let needs = extras.of_function(f)
         out.text.push("\n${c.function_text(f, f.name, 0, f.name == "main", forks, needs, next, mut out)}")
         out.functions.push(Signature {
@@ -34,14 +37,30 @@ pub fn convert(p: Program) -> Converted {
     out
 }
 
-/// Every function gets a name of its own.
-priv fn names(p: Program) -> Map<str, str> {
+/// Every function gets a name of its own, equal copies of a generic one share theirs.
+priv fn Writer.all_names(c: Writer) -> Map<str, str> {
     let used: Set<str> = Set.new()
     let out: Map<str, str> = Map.new()
-    for f in p.functions {
-        let name = if f.name == "main" { "main" } else if f.constant && is_literal(f.body) { std.text.ascii_upper_str(snake(f.name)) } else { snake(f.name) }
-        while used.contains(name) { name.push("_") }
+    let copies: Map<str, str> = Map.new()
+    for f in c.p.functions {
+        let key = ""
+        if f.generic is .Some(of) {
+            key = "$of(${std.text.join([c.ty(x.ty) for x in f.params], ", ")}) -> ${c.ty(f.result)}"
+            if copies.lookup(key) is .Some(same) {
+                out.insert(f.name.clone(), same)
+                continue
+            }
+        }
+        let base = if f.name == "main" { "main" } else { snake(before_dot(f.name)) }
+        if f.constant && is_literal(f.body) { base = std.text.ascii_upper_str(base) }
+        let name = base.clone()
+        let i: u64 = 1
+        while used.contains(name) {
+            i += 1
+            name = "$base$i"
+        }
         let _ = used.insert(name.clone())
+        if key != "" { copies.insert(key, name.clone()) }
         out.insert(f.name.clone(), name)
     }
     out
@@ -68,7 +87,7 @@ priv fn Writer.settled(c: Writer, t: Type) -> Type {
         .List(of) => .List(c.settled(of)),
         .Tuple(items) => .Tuple([c.settled(x) for x in items]),
         .Result { value, error } => .Result { value: c.settled(value), error: c.settled(error) },
-        .Action { value, errors } => .Action { value: c.settled(value), errors: errors.clone() },
+        .Code { takes, value, errors } => .Code { takes: [c.settled(x) for x in takes], value: c.settled(value), errors: errors.clone() },
         _ => t.clone(),
     }
 }
@@ -136,6 +155,7 @@ priv fn Writer.function_text(c: Writer, f: Function, within: str, depth: u64, ma
     let name = if depth > 0 { snake(f.name) } else { c.names.lookup(f.name) ?? "" }
     if f.constant && is_literal(f.body) { return "const $name: ${c.ty(f.result)} = ${page.lines(steps, 0)}" }
     let head = "${indent(depth)}${if main { "pub " } else { "" }}fn $name(${std.text.join(params, ", ")})${c.result_text(f.result)}${row("needs", grants)}${row("fails", f.fails)}"
+    if depth == 0 && c.inline.contains(f.name) { head = "@inline\n$head" }
     if page.line(steps) is .Some(line) && head.len() + line.len() < 100 { return "$head $line\n" }
     "$head {\n${page.lines(steps, depth + 1)}${indent(depth)}}\n"
 }

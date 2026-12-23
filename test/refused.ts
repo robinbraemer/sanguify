@@ -57,6 +57,10 @@ const both = (a: Box, b: Box): number => { a.count = a.count + 1; return b.count
 const same = (b: Box): Box => b
 const wrap = (xs: ReadonlyArray<number>): { readonly items: ReadonlyArray<number> } => ({ items: xs })
 const store = (b: Bag, xs: Array<number>): void => { b.items = xs }
+const id = <A>(a: A): A => a
+const firstOf = <A>(xs: ReadonlyArray<A>): A => xs[0]!
+const with_ = <A>(a: A, f: (a: A) => void): A => { f(a); return a }
+const keep = <A>(xs: Array<A>, a: A): void => { xs.push(a) }
 const total = (xs: ReadonlyArray<number>): number => xs.reduce((a, b) => a + b, 0)
 `
 const box = "const a: Box = { count: n }", bag = "const a: Bag = { items: [n] }", list = "const l: Array<number> = [n]", boxes = "const l: Array<Box> = [{ count: n }]"
@@ -89,6 +93,19 @@ const shared: Record<string, string> = {
   wrapped: `${list}; const w = wrap(l); l.push(1); return w.items.length`,
   stored: `const a: Bag = { items: [] }; ${list}; store(a, l); l.push(1); return a.items.length`,
   inLoop: `${box}; const l: Array<Box> = []; for (let i = 0; i < 3; i++) { a.count = i; l.push(a) } return l[0]!.count`,
+  found: `${boxes}; const x = l.find((y) => y.count === n); if (x !== undefined) { x.count = 9 } return l[0]!.count`,
+  atPlace: `${boxes}; const x = l.at(0); if (x !== undefined) { x.count = 9 } return l[0]!.count`,
+  sliced: `${boxes}; const m = l.slice(0); m[0]!.count = 7; return l[0]!.count`,
+  flat: `${boxes}; const m = l.flatMap((x) => [x]); m[0]!.count = 7; return l[0]!.count`,
+  callback: `${boxes}; const i = l.findIndex((x) => { x.count = 9; return true }); return l[0]!.count + i`,
+  generic: `${box}; const b = id(a); b.count = 9; return a.count`,
+  genericFirst: `${boxes}; const b = firstOf(l); b.count = 9; return l[0]!.count`,
+  passedChange: `${box}; const b = with_(a, (x) => { x.count = 9 }); return a.count + b.count`,
+  passedBoth: `${box}; const b = with_(a, () => { a.count = 9 }); return a.count + b.count`,
+  passedBothRead: `${box}; const at = (b: Box, f: () => void): number => { f(); return b.count }; return at(a, () => { a.count = 9 })`,
+  passedList: `${list}; const i = l.findIndex((x) => { l.push(x); return l.length > 5 }); return i`,
+  genericPush: `${box}; const l: Array<Box> = []; keep(l, a); a.count = 9; return l[0]!.count`,
+  piped: `${box}; const o = Option.some(a).pipe(Option.filter((x) => x.count > 0)); if (Option.isSome(o)) { o.value.count = 9 } return a.count`,
   ref: `const r = yield* Ref.make<Box>({ count: n }); const a = yield* Ref.get(r); a.count = 9; return (yield* Ref.get(r)).count`,
   laterEffect: `const l: Array<number> = [n]; const add = Effect.sync(() => { l.push(1) }); const a: Bag = { items: l }; yield* add; return a.items.length`
 }
@@ -114,6 +131,11 @@ const b = (n: number): number => a(n) + 1
 const c = (n: number) => { const { x } = { x: n }; return x }
 Effect.runPromise(Console.log(\`\${b(1)} \${c(2)}\`))
 `))
+// what a function of the library can't do is said where it is called
+todo.push(() => expect("inside the library", "inside_the_library.ts:14: for loop over fractions, in slice of the library", `${HEAD}const a = (xs: ReadonlyArray<number>, n: number): number => xs.slice(n / 2).length\nEffect.runPromise(Console.log(\`\${a([1], 2)}\`))\n`))
+todo.push(() => expect("functions in functions", "several places", `${HEAD}const twice = (n: number, f: (n: number) => boolean): boolean => f(n) && f(n + 1)
+const a = (xs: ReadonlyArray<number>, n: number): boolean => twice(n, (x) => xs.every((y) => y > x))
+Effect.runPromise(Console.log(\`\${a([1], 2)}\`))\n`))
 for (const f of todo) await f()
 const all = todo.length
 console.log(`refusals: ${all - bad} of ${all} as expected`)

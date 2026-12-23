@@ -1,0 +1,9 @@
+/// Lower case as JavaScript does it.
+pub fn to_lower_case(s: str) -> str {
+    let out = ""
+    for c in s.chars() { if c == 0x130 { out.push("i̇") } else { out.push_char(to_lower_case_one(c)) } }
+    out
+}
+
+/// Stops at a capital sigma, whose small form depends on the letters around it.
+priv fn to_lower_case_one(c: std.text.Char) -> std.text.Char requires c != 0x3a3 { std.text.lower_char(c) }

@@ -3,8 +3,10 @@
   "version": "0.0.0",
   "private": true,
   "license": "MIT",
+  "repository": "github:robinbraemer/transfuse",
   "description": "Turns Effect TypeScript into a native Blood binary, checked against the original",
   "type": "module",
+  "exports": "./library/blood.ts",
   "bin": {
     "transfuse": "src/cli.ts"
   },
@@ -13,6 +15,7 @@
     "compare": "bun test/compare.ts",
     "diagram": "bun docs/render.ts",
     "fuzz": "bun test/fuzz.ts",
+    "prove": "bun src/cli.ts prove",
     "test": "test/all.sh"
   },
   "dependencies": {

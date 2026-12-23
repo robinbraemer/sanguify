@@ -11,9 +11,8 @@ pub struct Numbers {
     priv moves: Vec<(u64, u64)>
 }
 
-/// Slot `next` is always an integer, the one after it always a float.
 pub fn Numbers.decide(p: Program, w: World) -> Numbers {
-    let n = Numbers { parent: [i for i in 0..p.next + 2], float: [i == p.next + 1 for i in 0..p.next + 2], moves: [] }
+    let n = Numbers { parent: [i for i in 0..p.next], float: [i == 1 for i in 0..p.next], moves: [] }
     for f in p.functions { of_function(p, w, f, mut n) }
     for l in p.layers {
         for f in l.operations {
@@ -73,7 +72,10 @@ priv fn Numbers.same(mut n: Numbers, a: Type, b: Type) {
             n.same(e, g)
         }
         (.Tuple(xs), .Tuple(ys)) => { for i in 0..std.num.min(xs.len(), ys.len()) { n.same(xs[i], ys[i]) } }
-        (.Action { value: x, .. }, .Action { value: y, .. }) => { n.same(x, y) }
+        (.Code { takes: xs, value: x, .. }, .Code { takes: ys, value: y, .. }) => {
+            for i in 0..std.num.min(xs.len(), ys.len()) { n.same(xs[i], ys[i]) }
+            n.same(x, y)
+        }
         _ => {}
     }
 }
@@ -109,7 +111,19 @@ priv fn Expr.flow(e: Expr, p: Program, w: World, f: Function, mut n: Numbers) {
     match e.kind {
         .Number { text } => { if !whole(text) { n.mark_type(e.ty) } }
         .Var { id } => { n.same(e.ty, w.binds.lookup(id) ?? .Unit) }
-        .Run { id } => { if w.binds.lookup(id) is .Some(.Action { value, .. }) { n.same(value, e.ty) } }
+        .Run { id, args } => {
+            if w.binds.lookup(id) is .Some(.Code { takes, value, .. }) {
+                for i in 0..args.len() { n.into(args[i].ty, takes[i]) }
+                n.same(value, e.ty)
+            }
+        }
+        .Native { gives, .. } => { n.into(gives, e.ty) }
+        .Lambda { params, body } => {
+            if e.ty is .Code { takes, value, .. } {
+                for i in 0..params.len() { n.same(params[i].ty, takes[i]) }
+                n.into(body.ty, value)
+            }
+        }
         .Field { of, name } => { if of.ty is .Named(t) { n.same(e.ty, member(w.fields(p, t, t), name)) } }
         .Part { of, at } => { if of.ty is .Tuple(items) { n.same(e.ty, items[at]) } }
         .Index { of, .. } => { n.same(e.ty, inner(of.ty)) }

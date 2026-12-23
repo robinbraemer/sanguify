@@ -12,6 +12,8 @@ pub struct Writer {
     pub s: Sharing
     /// The Blood names of the functions.
     pub names: Map<str, str>
+    /// Functions that are written in place.
+    pub inline: Set<str>
 }
 
 /// The state while one function is written.
@@ -79,15 +81,17 @@ pub fn Writer.ty(c: Writer, t: Type) -> str {
         .Tuple(items) => "(${std.text.join([c.ty(x) for x in items], ", ")})",
         .Result { value, error } => "Result<${c.ty(value)}, ${if error is .Never { "std.tasks.NoError" } else { c.ty(error) }}>",
         .Named(name) => name.clone(),
-        .Action { value, errors } => if errors.len() > 0 { "() -> Result<${c.ty(value)}, ${errors[0]}>" } else { "() -> ${c.ty(value)}" },
+        .Code { takes, value, errors } => {
+            let to = if errors.len() > 0 { "Result<${c.ty(value)}, ${errors[0]}>" } else { c.ty(value) }
+            "(${std.text.join([c.ty(x) for x in takes], ", ")}) -> $to"
+        }
     }
 }
 
-priv fn Writer.int(c: Writer) -> Type { .Number(c.p.next) }
+const INT: Type = .Number(0)
+const FLOAT: Type = .Number(1)
 
-priv fn Writer.float(c: Writer) -> Type { .Number(c.p.next + 1) }
-
-priv fn Writer.number_type(c: Writer, float: bool) -> Type { if float { c.float() } else { c.int() } }
+priv fn number_type(float: bool) -> Type { if float { FLOAT } else { INT } }
 
 /// Is this expression a float once it is written?
 priv fn Writer.is_float(c: Writer, e: Expr) -> bool { c.n.float_type(e.ty) }
@@ -215,6 +219,7 @@ pub fn Writer.steps(c: Writer, mut f: Work, e: Expr, goal: Goal) -> Vec<Out> {
             out
         }
         .If { cond, yes, no } => {
+            if c.known(cond) is .Some(always) { return if always { c.steps(mut f, yes, goal) } else if no is .Some(x) { c.steps(mut f, x, goal) } else { [] } }
             let asked = c.val(mut f, cond, .Bool)
             let on = c.steps(mut f, yes, goal)
             let off: Vec<Out> = if no is .Some(x) { c.steps(mut f, x, goal) } else { [] }
@@ -227,7 +232,7 @@ pub fn Writer.steps(c: Writer, mut f: Work, e: Expr, goal: Goal) -> Vec<Out> {
             let of = errors(c.p, c.w, body)
             if of.len() == 0 { return c.steps(mut f, body, goal) }
             let left = f.fresh("left")
-            let start = c.val(mut f, times, c.int())
+            let start = c.val(mut f, times, INT)
             let inner: Vec<Out> = if quiet { c.steps(mut f, body, goal) } else { [] }
             inner.push(.Leave { word: "break", value: if quiet { .None } else { .Some(c.own(mut f, body, goal.want)) } })
             let again: Out = .Call { name: "continue", args: one(.Binary { op: "-", left: name(left), right: digits("1") }) }
@@ -250,7 +255,7 @@ pub fn Writer.steps(c: Writer, mut f: Work, e: Expr, goal: Goal) -> Vec<Out> {
             out
         }
         .Sleep { milliseconds } => {
-            let wait: Out = .Call { name: "std.time.millis", args: one(c.val(mut f, milliseconds, c.int())) }
+            let wait: Out = .Call { name: "std.time.millis", args: one(c.val(mut f, milliseconds, INT)) }
             one(ignored(.Call { name: "std.tasks.sleep", args: one(wait) }))
         }
         .EachTogether { .. } => c.each_together(mut f, e, quiet),
@@ -351,7 +356,7 @@ priv fn Writer.push_text(c: Writer, mut f: Work, place: Expr, to: Out, more: Exp
     out
 }
 
-priv fn Expr.mentions(e: Expr, id: u64) -> bool {
+pub fn Expr.mentions(e: Expr, id: u64) -> bool {
     if e.kind is .Var(other) && other == id { return true }
     any_child(e, { x => x.mentions(id) })
 }
@@ -404,9 +409,9 @@ priv fn Writer.count(c: Writer, mut f: Work, e: Expr) -> Vec<Out> {
             let _ = f.counters.insert(bind.id)
             return one(.For { id: bind.id, of: .Range { from: c.size(mut f, from), to: c.size(mut f, to), last: last }, steps: c.steps(mut f, body, nowhere()) })
         }
-        let start = c.val(mut f, from, c.int())
-        let end = c.val(mut f, to, c.int())
-        if end.is_open() { start = c.closed(start, c.int()) }
+        let start = c.val(mut f, from, INT)
+        let end = c.val(mut f, to, INT)
+        if end.is_open() { start = c.closed(start, INT) }
         return one(.For { id: bind.id, of: .Range { from: start, to: end, last: last }, steps: c.steps(mut f, body, nowhere()) })
     }
     []
@@ -434,7 +439,7 @@ priv fn Writer.position(c: Writer, mut f: Work, e: Expr) -> Out {
     if e.kind is .Binary { op, left, right } && op is .Subtract && left.kind is .Length(_) && natural(right) {
         return .Binary { op: "-", left: c.size(mut f, left), right: c.size(mut f, right) }
     }
-    .Method { of: c.bare(mut f, e, c.int()), name: "to_u64", args: [] }
+    .Method { of: c.bare(mut f, e, INT), name: "to_u64", args: [] }
 }
 
 /// `for x in of { out.push(..) }` with its list in front and behind.
@@ -462,7 +467,7 @@ priv fn Out.is_simple(o: Out) -> bool {
 /// Does nothing but give a value.
 priv fn Writer.is_quiet(c: Writer, e: Expr) -> bool {
     match e.kind {
-        .Append { .. } | .Set { .. } | .Print(_) | .Fail(_) | .Run(_) | .Operation { .. } | .Sleep(_) => return false,
+        .Append { .. } | .Set { .. } | .Print(_) | .Fail(_) | .Run { .. } | .Operation { .. } | .Sleep(_) => return false,
         .Call { name: to, args } => {
             let g = c.w.function(c.p, to)
             if g.fails.len() + g.needs.len() > 0 { return false }
@@ -558,6 +563,19 @@ priv fn Writer.spread(c: Writer, mut f: Work, e: Expr, items: Vec<Item>, want: T
 // ---------------------------------------------------------------- choices
 
 priv fn literal(e: Expr) -> Option<bool> { if e.kind is .Bool(value) { .Some(value) } else { .None } }
+
+/// What a test always gives. An integer is never NaN, so it always equals itself.
+priv fn Writer.known(c: Writer, e: Expr) -> Option<bool> {
+    match e.kind {
+        .Bool(value) => .Some(value),
+        .Not(of) => c.known(of).map({ move b => !b }),
+        .Block(steps) => if steps.len() == 1 { c.known(steps[0]) } else { .None },
+        .Binary { op, left, right } => {
+            if (op is .Equal || op is .NotEqual) && left.kind is .Var(a) && right.kind is .Var(b) && a == b && left.ty is .Number(_) && !c.is_float(left) { .Some(op is .Equal) } else { .None }
+        }
+        _ => .None,
+    }
+}
 
 /// The pattern for a case, with a variable for every field.
 priv fn Writer.fields_of(c: Writer, mut f: Work, bind: Param, path: str, fields: Vec<Member>, whole: Option<Out>) -> Shape {
@@ -685,7 +703,10 @@ priv fn ends(steps: Vec<Out>) -> bool {
 /// `of ?? other`
 priv fn Writer.fallback(c: Writer, mut f: Work, of: Expr, other: Expr, want: Type) -> Out {
     let first = if c.w.copies(c.p, of.ty) { c.bare(mut f, of, of.ty) } else { c.closed(c.own(mut f, of, of.ty), of.ty) }
-    if c.n.float_type(element(of.ty)) != c.n.float_type(want) { first = .Method { of: first, name: "map", args: one(word("{ x => x.to_f64() }")) } }
+    if c.n.float_type(element(of.ty)) != c.n.float_type(want) {
+        let x = f.fresh("x")
+        first = .Method { of: first, name: "map", args: one(.Closure { takes: "move ", ids: [x], steps: one(.Method { of: name(x), name: "to_f64", args: [] }) }) }
+    }
     .Binary { op: "??", left: first, right: c.own(mut f, other, want) }
 }
 
@@ -833,7 +854,6 @@ priv fn fit(o: Out, mine: bool, want: bool) -> Out { if mine == want { o.clone()
 pub fn Writer.val(c: Writer, mut f: Work, e: Expr, want: Type) -> Out {
     let mine = c.is_float(e)
     let float = if want is .Number(slot) { c.n.is_float(slot) } else { mine }
-    let number = c.number_type(float)
     match e.kind {
         .Unit => word("()"),
         .Bool { value } => word(if value { "true" } else { "false" }),
@@ -848,9 +868,24 @@ pub fn Writer.val(c: Writer, mut f: Work, e: Expr, want: Type) -> Out {
         .Part { of, at } => fit(.Field { of: c.bare(mut f, of, of.ty), name: "$at" }, mine, float),
         .Index { of, at } => fit(.Index { of: c.bare(mut f, of, of.ty), at: c.position(mut f, at) }, mine, float),
         .Call { name: to, args } => fit(c.call(mut f, e, to, args), mine, float),
-        .Run { id } => {
-            let fails = c.w.binds.lookup(id) is .Some(.Action { errors: xs, .. }) && xs.len() > 0
-            fit(if fails { .Pass(.Run(id)) } else { .Run(id) }, mine, float)
+        .Run { id, args } => {
+            if c.w.binds.lookup(id) is .Some(.Code { takes, errors: xs, .. }) {
+                let given: Vec<Out> = []
+                for i in 0..args.len() { given.push(c.val(mut f, args[i], takes[i])) }
+                let o: Out = .Run { id: id, args: given }
+                return fit(if xs.len() > 0 { .Pass(o) } else { o }, mine, float)
+            }
+            word("()")
+        }
+        .Native { path, takes, gives, args } => {
+            let method = path.starts_with(".")
+            let given: Vec<Out> = []
+            for i in 0..args.len() {
+                if c.is_float(args[i]) && takes[i] is .Number(0) { f.no(args[i], "a number that may have a fraction or be NaN, where Blood needs an integer") }
+                given.push(if method && i == 0 { c.bare(mut f, args[i], takes[i]) } else { c.val(mut f, args[i], takes[i]) })
+            }
+            let o: Out = if method { .Method { of: given[0].clone(), name: path[1..].clone(), args: [given[i].clone() for i in 1..given.len()] } } else { .Call { name: path.clone(), args: given } }
+            fit(o, c.n.float_type(gives), float)
         }
         .Operation { service, name: what, args } => {
             let to = c.w.operation(c.p, service, what)
@@ -861,7 +896,7 @@ pub fn Writer.val(c: Writer, mut f: Work, e: Expr, want: Type) -> Out {
         }
         .Not { of } => .Before { word: "!", of: c.val(mut f, of, .Bool) },
         .Negate { of } => {
-            let x = c.val(mut f, of, c.number_type(mine || float))
+            let x = c.val(mut f, of, number_type(mine || float))
             let o: Out = if x is .Number { text, .. } { digits("-$text") } else { .Before { word: "-", of: x } }
             fit(o, mine || float, float)
         }
@@ -911,17 +946,6 @@ pub fn Writer.val(c: Writer, mut f: Work, e: Expr, want: Type) -> Out {
             let units: Out = .Call { name: "std.utf16.utf8_to_utf16", args: one(c.val(mut f, of, .Text)) }
             .Method { of: .Method { of: units, name: "len", args: [] }, name: if float { "to_f64" } else { "to_i64" }, args: [] }
         }
-        .JoinText { of, separator } => .Call { name: "std.text.join", args: [c.val(mut f, of, of.ty), c.val(mut f, separator, .Text)] },
-        .TextOp { op, of, with } => {
-            if op is .Split && (with.kind is .Text(s) && s == "") { f.no(e, "split into single characters") }
-            let what = match op {
-                .Contains => "contains",
-                .StartsWith => "starts_with",
-                .EndsWith => "ends_with",
-                .Split => "split",
-            }
-            .Method { of: c.val(mut f, of, .Text), name: what, args: one(c.val(mut f, with, .Text)) }
-        }
 
         .Together { parts } => {
             if want is .Tuple(ts) { return .Beside { word: "all", parts: c.branches(mut f, e, parts, ts) } }
@@ -940,11 +964,14 @@ priv fn Writer.call(c: Writer, mut f: Work, e: Expr, to: str, args: Vec<Expr>) -
     if g.constant { return word(path) }
     let before: Vec<Out> = []
     let given: Vec<Out> = []
+    c.apart(mut f, g, args)
     for i in 0..args.len() {
         let a = args[i]
         let p = g.params[i]
-        if p.ty is .Action { value, errors: es } {
-            given.push(c.action(mut f, a, value, es))
+        if p.ty is .Code { value, errors: es, .. } {
+            let o = if a.kind is .Lambda { params, body } { c.closure(mut f, [x.id for x in params], body, value, es) } else { c.val(mut f, a, p.ty) }
+            if !c.inline.contains(g.name) && o is .Closure { steps, .. } && steps.any({ s => s.has_closure() }) { f.no(a, "a function that has functions of its own, passed to one that calls it in several places or calls itself") }
+            given.push(o)
             continue
         }
         let o = c.val(mut f, a, p.ty)
@@ -974,24 +1001,46 @@ priv fn Writer.call(c: Writer, mut f: Work, e: Expr, to: str, args: Vec<Expr>) -
     .Block(before)
 }
 
+/// Code that is passed must not change what goes to the function in another way, and the other way round.
+priv fn Writer.apart(c: Writer, mut f: Work, g: Function, args: Vec<Expr>) {
+    for i in 0..args.len() {
+        if !(args[i].kind is .Lambda { .. }) { continue }
+        let (reads, writes) = touches(args[i])
+        for j in 0..args.len() {
+            let shared = if j == i { false } else if args[j].kind is .Lambda { .. } {
+                let (theirs, _) = touches(args[j])
+                writes.items().any({ id => theirs.contains(id) })
+            } else { root(args[j]) is .Some(id) && !is_plain(args[j].ty) && (writes.contains(id) || changes(g, g.params[j].id) && reads.contains(id)) }
+            if shared { f.no(args[i], "a function that changes something the call gets in another way too") }
+        }
+    }
+}
+
 /// Can another argument take in the object of this one?
 priv fn others_keep(c: Writer, g: Function, i: u64, t: Type) -> bool {
     for j in 0..g.params.len() { if j != i && changes(g, g.params[j].id) && may_hold(c.p, c.w, t, g.params[j].ty) { return true } }
     false
 }
 
-/// Work handed to a function. Closures can't name an error, so one that can fail gives a `Result`.
-priv fn Writer.action(c: Writer, mut f: Work, e: Expr, value: Type, may: Vec<str>) -> Out {
+priv fn Out.has_closure(o: Out) -> bool {
+    if o is .Closure { .. } { return true }
+    let found = false
+    each_part(o, { x => if x.has_closure() { found = true } })
+    found
+}
+
+/// Code handed to a function. Closures can't name an error, so one that can fail gives a `Result`.
+priv fn Writer.closure(c: Writer, mut f: Work, ids: Vec<u64>, e: Expr, value: Type, may: Vec<str>) -> Out {
     let steps = c.steps(mut f, e, Goal { want: value.clone(), tail: false })
-    if may.len() == 0 { return .Closure { takes: "", ids: [], steps: steps } }
+    if may.len() == 0 { return .Closure { takes: "", ids: ids.clone(), steps: steps } }
     let last = if value is .Unit { word("()") } else { steps.pop() ?? word("()") }
     steps.push(.Call { name: ".Ok", args: one(last) })
-    if errors(c.p, c.w, e).len() == 0 { return .Closure { takes: "", ids: [], steps: steps } }
+    if errors(c.p, c.w, e).len() == 0 { return .Closure { takes: "", ids: ids.clone(), steps: steps } }
     let fields: Vec<(str, u64)> = []
     for m in c.w.members(c.p, may[0], may[0]) { fields.push((snake(m.name), f.fresh(m.name))) }
     let again: Out = .Record { name: may[0].clone(), fields: [(n.clone(), name(id)) for (n, id) in fields], base: .None }
     let arm = Way { pattern: .Fields { name: may[0].clone(), binds: fields.clone(), more: fields.len() == 0 }, guard: .None, steps: one(.Call { name: ".Err", args: one(again) }) }
-    .Closure { takes: "", ids: [], steps: one(.Catch { body: steps, arms: [arm] }) }
+    .Closure { takes: "", ids: ids.clone(), steps: one(.Catch { body: steps, arms: [arm] }) }
 }
 
 priv fn is_order(op: Op) -> bool { op is .Less || op is .LessEqual || op is .Greater || op is .GreaterEqual || op is .Equal || op is .NotEqual }
@@ -1006,24 +1055,24 @@ priv fn Writer.binary(c: Writer, mut f: Work, e: Expr, op: Op, left: Expr, right
             return .Binary { op: sign, left: c.leading(a, b, left.ty), right: b }
         }
         if natural(left) && natural(right) && (left.kind is .Length(_) || right.kind is .Length(_)) { return .Binary { op: sign, left: c.size(mut f, left), right: c.size(mut f, right) } }
-        let t = c.number_type(c.is_float(left) || c.is_float(right))
+        let t = number_type(c.is_float(left) || c.is_float(right))
         let a = c.val(mut f, left, t)
         let b = c.val(mut f, right, t)
         return .Binary { op: sign, left: c.leading(a, b, t), right: b }
     }
     // convert the operands, not the result: integers have no -0, and a float may show it
     let of = c.is_float(e) || float || op is .Divide
-    let t = c.number_type(of)
+    let t = number_type(of)
     fit(.Binary { op: sign, left: c.val(mut f, left, t), right: c.val(mut f, right, t) }, of, float)
 }
 
 priv fn Writer.math(c: Writer, mut f: Work, op: MathOp, args: Vec<Expr>, mine: bool, float: bool) -> Out {
     let first = args[0]
     let whole_already = !c.is_float(first) && !(first.kind is .Number(t) && !whole(t))
-    let t = c.float()
+    let t = FLOAT
     match op {
         .Floor | .Ceil | .Trunc => {
-            if whole_already { return c.val(mut f, first, c.number_type(float)) }
+            if whole_already { return c.val(mut f, first, number_type(float)) }
             let what = match op {
                 .Floor => "floor",
                 .Ceil => "ceil",
@@ -1033,7 +1082,7 @@ priv fn Writer.math(c: Writer, mut f: Work, op: MathOp, args: Vec<Expr>, mine: b
         }
         // halves go up; adding 0.5 first would round 0.49999999999999994 to 1
         .Round => {
-            if whole_already { return c.val(mut f, first, c.number_type(float)) }
+            if whole_already { return c.val(mut f, first, number_type(float)) }
             let x = f.fresh("exact")
             let low = f.fresh("low")
             let v = c.val(mut f, first, t)
@@ -1043,7 +1092,7 @@ priv fn Writer.math(c: Writer, mut f: Work, op: MathOp, args: Vec<Expr>, mine: b
         }
         .Sqrt => fit(.Method { of: c.bare(mut f, first, t), name: "sqrt", args: [] }, true, float),
         .Abs => {
-            let of = c.number_type(mine || float)
+            let of = number_type(mine || float)
             fit(.Method { of: c.bare(mut f, first, of), name: "abs", args: [] }, mine || float, float)
         }
         // for floats: NaN wins and -0 is below 0
@@ -1054,8 +1103,8 @@ priv fn Writer.math(c: Writer, mut f: Work, op: MathOp, args: Vec<Expr>, mine: b
                 _ => if of { "std.f64.minimum" } else { "std.num.min" },
             }
             // only the functions for floats say what they take
-            let o = if of && args.len() > 1 { c.val(mut f, first, c.number_type(of)) } else { c.bare(mut f, first, c.number_type(of)) }
-            for i in 1..args.len() { o = .Call { name: path.clone(), args: [o, c.val(mut f, args[i], c.number_type(of))] } }
+            let o = if of && args.len() > 1 { c.val(mut f, first, number_type(of)) } else { c.bare(mut f, first, number_type(of)) }
+            for i in 1..args.len() { o = .Call { name: path.clone(), args: [o, c.val(mut f, args[i], number_type(of))] } }
             fit(o, of, float)
         }
         .IsInteger => {

@@ -78,7 +78,7 @@ priv fn Outside.see(mut o: Outside, e: Expr) {
     for b in binds(e) { let _ = o.own.insert(b.id) }
     match e.kind {
         .Var { id } => { let _ = o.used.insert(id) }
-        .Run { id } => { let _ = o.used.insert(id) }
+        .Run { id, .. } => { let _ = o.used.insert(id) }
         _ => {}
     }
     if changed(e) is .Some(x) && x.kind is .Var(id) { let _ = o.dirty.insert(id) }
@@ -225,6 +225,7 @@ priv fn Uses.back(mut u: Uses, e: Expr) {
             u.again(body)
             u.back(times)
         }
+        .Lambda { body, .. } => { u.again(body) }
         .Together { parts } => { for x in parts { u.again(x) } }
         .Race { first, second } => {
             u.again(second)
@@ -260,6 +261,15 @@ priv fn Uses.loop_over(mut u: Uses, of: Expr, body: Expr) {
     u.again(body)
     hold(mut u.held, o.used, -1)
     u.back(of)
+}
+
+/// The variables from around it that a piece of code mentions, and those it changes.
+pub fn touches(e: Expr) -> (Set<u64>, Set<u64>) {
+    let o = outside(e)
+    let writes: Set<u64> = Set.new()
+    e.written(mut writes)
+    for id in o.own.items() { let _ = writes.remove(id) }
+    (o.used, writes)
 }
 
 /// Does the function change what a parameter refers to?

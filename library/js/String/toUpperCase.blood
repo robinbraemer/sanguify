@@ -1,0 +1,38 @@
+/// Upper case as JavaScript does it, where some letters become several.
+pub fn to_upper_case(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        match c {
+            0xdf => { out.push("SS") }
+            0x149 => { out.push("ʼN") }
+            0x1f0 => { out.push("J̌") }
+            0x1e96 => { out.push("H̱") }
+            0x1e97 => { out.push("T̈") }
+            0x1e98 => { out.push("W̊") }
+            0x1e99 => { out.push("Y̊") }
+            0x1e9a => { out.push("Aʾ") }
+            0xfb00 => { out.push("FF") }
+            0xfb01 => { out.push("FI") }
+            0xfb02 => { out.push("FL") }
+            0xfb03 => { out.push("FFI") }
+            0xfb04 => { out.push("FFL") }
+            0xfb05 | 0xfb06 => { out.push("ST") }
+            _ => { out.push_char(to_upper_case_one(c)) }
+        }
+    }
+    out
+}
+
+/// Greek letters with several accents and Armenian ligatures become several letters too. This stops there.
+priv fn to_upper_case_one(c: std.text.Char) -> std.text.Char {
+    to_upper_case_known(!to_upper_case_several(c))
+    std.text.upper_char(c)
+}
+
+priv fn to_upper_case_known(ok: bool) requires ok {}
+
+priv fn to_upper_case_several(c: std.text.Char) -> bool {
+    let between: Vec<(u32, u32)> = [(0x1f80, 0x1faf), (0x1fb2, 0x1fb4), (0x1fc2, 0x1fc4), (0x1fe2, 0x1fe4), (0x1ff2, 0x1ff4), (0xfb13, 0xfb17), (0x1fb6, 0x1fb7), (0x1fc6, 0x1fc7), (0x1fd2, 0x1fd3), (0x1fd6, 0x1fd7), (0x1fe6, 0x1fe7), (0x1ff6, 0x1ff7)]
+    let one: Vec<u32> = [0x390, 0x3b0, 0x587, 0x1f50, 0x1f52, 0x1f54, 0x1f56, 0x1fbc, 0x1fcc, 0x1ffc]
+    c >= 0x390 && (one.any({ x => c == x }) || between.any({ x => c >= x.0 && c <= x.1 }))
+}
