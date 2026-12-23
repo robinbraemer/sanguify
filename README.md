@@ -121,7 +121,7 @@ bun install
 bun run test
 ```
 
-[AGENTS.md](AGENTS.md) explains the code and the rules it follows, for people too.
+[AGENTS.md](AGENTS.md) explains the design and the rules, for people too.
 
 ## License
 

@@ -11,7 +11,7 @@
   "scripts": {
     "check": "tsc",
     "compare": "bun test/compare.ts",
-    "diagram": "docs/render.sh",
+    "diagram": "bun docs/render.ts",
     "fuzz": "bun test/fuzz.ts",
     "test": "test/all.sh"
   },

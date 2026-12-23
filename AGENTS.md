@@ -15,31 +15,6 @@ Everything below follows from three promises to the user:
 2. **No guessing.** Code without an exact counterpart is refused with file, line and reason. A refusal is a good result, a wrong program is the worst one.
 3. **Readable output.** The result looks like Blood a person would write.
 
-## Layout
-
-| Path | Contents |
-|---|---|
-| `src/numbers.ts` | decides for every `number` whether it is `i64` or `f64` |
-| `src/sharing.ts` | finds objects that two names share while one of them changes |
-| `src/convert.ts` | types, structs, enums and how values flow between them |
-| `src/emit.ts` | expressions, array and `Option` functions |
-| `src/effects.ts` | effects, services, layers, functions and statements |
-| `src/package.ts` | converts one file and writes the Blood package |
-| `src/compare.ts` | runs each function as TypeScript and as Blood on the same inputs |
-| `src/oracle.ts` | child process that runs the TypeScript side |
-| `src/cli.ts` | the command: convert, compare, build, measure |
-| `exact/` | Blood code that formats floats like JavaScript, copied into packages that need it |
-| `test/compare.ts` | the comparison with details for every function |
-| `test/refused.ts` | code that has to be refused, with the reason |
-| `test/fuzz.ts` | writes random functions and compares them |
-| `test/fuzz_sharing.ts` | writes random functions that pass changing objects around |
-| `test/program.sh` | converts a whole program and compares its output |
-| `docs/` | the picture in the README, `bun run diagram` renders it |
-| `examples/` | programs for the README, `orders.blood` is generated |
-| `out/` | generated, not in git |
-
-The classes build on each other: `Converter`, `Emitter`, `EffectConverter`.
-
 ## Commands
 
 `blood` must be on the `PATH`.
@@ -53,15 +28,16 @@ bun run fuzz --seed 7                 # 60 random functions
 
 ## Rules
 
-- **Start from a failing comparison.** To fix a bug or add a feature, first put the smallest TypeScript that shows it into `test/programs/pure.ts` or `examples/`, then change the converter.
+- **Start from a failing comparison.** To fix a bug or add a feature, first put the smallest TypeScript that shows it into `test/programs/`, then change the converter.
 - **The original decides what is right.** Compare against TypeScript, never against what the output should probably be.
 - **A difference is a missing refusal.** The comparison is the safety net. What it catches has to be converted correctly or refused before it runs.
 - **Refuse what you don't handle.** That includes options and extra arguments: an ignored option is a wrong program. Add the case to `test/refused.ts`.
 - **Extend `test/fuzz.ts`** when a new expression is supported. Fixed examples miss combinations.
 - **Check that a new test can fail.** Break the converter on purpose once and see the test notice.
-- **No JavaScript runtime in the output.** Use Blood's standard library or write the code in place. `exact/` is the only exception, and `--native` must work without it.
-- **Never fix generated Blood in this repository.** Change the converter and generate again.
+- **No JavaScript runtime in the output.** Use Blood's standard library or write the code in place. The only exception is `exact/`, which formats floats like JavaScript and is copied into packages that need it. `--native` must work without it.
+- **Never fix generated Blood in this repository**, `examples/*.blood` included. Change the converter and generate again.
 - **Only Effect 4.** Older versions are refused, not supported.
+- **The picture in the README** comes from `docs/how-it-works.html`. `bun run diagram` renders it.
 - **The README sells the finished tool with real output.** A visitor should get the value in the first lines. Its terminal output, code, numbers and support table come from real runs, and what doesn't work yet is said so. After a change to the output, copy `out/orders/main.blood` to `examples/orders.blood` and update the excerpt.
 - Use Bun, not npm. Use Effect in TypeScript where it handles errors or resources.
 
@@ -73,14 +49,14 @@ bun run fuzz --seed 7                 # 60 random functions
 - **One adapter per language.** It reads what the code means, not only its types: what a function needs, how it fails, how a division rounds, who shares an object. It also runs the original for the comparison.
 - **One core for all languages.** It decides on numbers, borrowing and layout, and prints. Nothing in it knows the source language, and what the adapter hands over must fit more than one.
 - **Gaps instead of a stop.** Convert every function that can be converted and report all refusals at once. What an agent writes for a gap lives in a file of its own, survives the next conversion and is compared like the rest.
-- **A small syntax tree of our own, not text.** The one inside Blood's compiler is internal and changes. Don't add code that inspects generated strings.
+- **Blood's own syntax tree, not text.** Take the tree and the parser from `compiler/syntax` at a fixed commit, so a change in Blood shows up when we update, not in someone's output. Print it ourselves: `compiler/print` writes the program after names are resolved, which isn't how a person writes it. Don't add code that inspects generated strings.
 - **Blood wherever possible.** Adapter and core should end up in Blood, talking to the checker as a separate process.
 
 ## Where JavaScript and Blood differ
 
 These have all caused wrong results before:
 
-- JavaScript hands on the same object, Blood copies or moves it. That is the same only if nobody changes it afterwards. `src/sharing.ts` refuses the rest.
+- JavaScript hands on the same object, Blood copies or moves it. That is the same only if nobody changes it afterwards. Refuse the rest.
 - A `number` can be `NaN`, infinite or `-0`, an `i64` can't. `1 / -0` makes the lost sign visible. Convert the operands to `f64` before an operation, not its result afterwards.
 - `Math.floor` and its relatives give an integer only if their operand is certainly finite.
 - `Math.max` returns `NaN` if any argument is `NaN`. In Blood that is `std.f64.maximum`, not `std.num.max`.
