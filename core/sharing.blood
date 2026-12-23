@@ -1,0 +1,126 @@
+/// In the source language two names can lead to the same object. Blood copies there, which is the
+/// same only if the object doesn't change afterwards. So every copy the core writes is checked.
+namespace core
+
+pub struct Sharing {
+    /// Kinds of objects that change through a name that may not be their only one.
+    priv changing: Set<str>
+    /// Changes that can't be written at all, by the id of the expression.
+    pub refused: Map<u64, str>
+}
+
+pub fn Sharing.of(p: Program, w: World) -> Sharing {
+    let s = Sharing { changing: Set.new(), refused: Map.new() }
+    for f in p.functions { s.function(p, w, f) }
+    for l in p.layers { for f in l.operations { s.function(p, w, f) } }
+    s
+}
+
+/// Variables of one function: those that only ever get objects made for them, and those that
+/// stand for an element of a list.
+priv struct Origins { made: Map<u64, bool>, elements: Map<u64, str> }
+
+priv fn Sharing.function(mut s: Sharing, p: Program, w: World, f: Function) {
+    let n = Origins { made: Map.new(), elements: Map.new() }
+    n.collect(f.body)
+    s.changes_of(p, w, n, f.body)
+}
+
+priv fn Origins.collect(mut n: Origins, e: Expr) {
+    match e.kind {
+        .Let { bind, value } => { n.gets(bind.id, value) }
+        .Set { place, value, .. } => { if place.kind is .Var(id) { n.gets(id, value) } }
+        .Each { bind, .. } => { n.elements.insert(bind.id, bind.name.clone()) }
+        .Map { bind, .. } => { n.elements.insert(bind.id, bind.name.clone()) }
+        .Filter { bind, .. } => { n.elements.insert(bind.id, bind.name.clone()) }
+        .AnyOf { bind, .. } => { n.elements.insert(bind.id, bind.name.clone()) }
+        .AllOf { bind, .. } => { n.elements.insert(bind.id, bind.name.clone()) }
+        .Fold { bind, .. } => { n.elements.insert(bind.id, bind.name.clone()) }
+        .Match { arms, .. } => { for a in arms { if a.pattern.bound() is .Some(b) { n.elements.insert(b.id, b.name.clone()) } } }
+        .EachTogether { bind, .. } => { n.elements.insert(bind.id, bind.name.clone()) }
+        _ => {}
+    }
+    each_child(e, { c => n.collect(c) })
+}
+
+priv fn Origins.gets(mut n: Origins, id: u64, value: Expr) { n.made.insert(id, (n.made.lookup(id) ?? true) && is_made(value)) }
+
+/// Does this expression make a new object?
+priv fn is_made(e: Expr) -> bool {
+    match e.kind {
+        .Record { .. } => true,
+        .Case { .. } => true,
+        .List(_) => true,
+        .Tuple(_) => true,
+        .Map { .. } => true,
+        .Filter { .. } => true,
+        .TextOp { .. } => true,
+        .If { yes, no, .. } => is_made(yes) && (no is .None || no is .Some(x) && is_made(x)),
+        _ => false,
+    }
+}
+
+priv fn Sharing.changes_of(mut s: Sharing, p: Program, w: World, n: Origins, e: Expr) {
+    if changed(e) is .Some(object) {
+        if root(object) is .Some(id) && n.elements.lookup(id) is .Some(name) { s.refused.insert(e.id, "change of an element through $name") }
+        // a change of a variable's own object concerns nobody else until it is copied
+        let local = object.kind is .Var(id) && (n.made.lookup(id) ?? false)
+        if !local { for k in kinds(p, w, object.ty) { let _ = s.changing.insert(k.clone()) } }
+    }
+    each_child(e, { c => s.changes_of(p, w, n, c) })
+}
+
+/// Types that can describe the same object have the same kind, whatever they are called.
+priv fn kinds(p: Program, w: World, t: Type) -> Vec<str> {
+    match t {
+        .List(of) => ["[${std.text.join(kinds(p, w, of), "|")}]"],
+        .Tuple(_) => ["()"],
+        .Option(of) => kinds(p, w, of),
+        .Named(name) => {
+            let out: Vec<str> = []
+            for c in w.decl(p, name).cases {
+                let names = [m.name.clone() for m in c.fields]
+                names.sort()
+                out.push("{${std.text.join(names, ",")}}")
+            }
+            out.sort()
+            out
+        }
+        .Text => ["text"],
+        .Bool => ["bool"],
+        .Number(_) => ["number"],
+        _ => [],
+    }
+}
+
+/// The kinds of a value and of everything in it.
+priv fn holds(p: Program, w: World, t: Type, mut out: Set<str>) {
+    let fresh = false
+    for k in kinds(p, w, t) { if out.insert(k.clone()) { fresh = true } }
+    match t {
+        .List(of) => { holds(p, w, of, mut out) }
+        .Option(of) => { if of is .Named(_) || of is .List(_) || of is .Tuple(_) { holds(p, w, of, mut out) } }
+        .Tuple(items) => { for x in items { holds(p, w, x, mut out) } }
+        .Result { value, error } => {
+            holds(p, w, value, mut out)
+            holds(p, w, error, mut out)
+        }
+        .Named(name) => { if fresh { for c in w.decl(p, name).cases { for m in c.fields { holds(p, w, m.ty, mut out) } } } }
+        _ => {}
+    }
+}
+
+pub fn Sharing.changes(s: Sharing, p: Program, w: World, t: Type) -> bool {
+    let all: Set<str> = Set.new()
+    holds(p, w, t, mut all)
+    for k in all.items_view() { if s.changing.contains(k) { return true } }
+    false
+}
+
+/// Can a value of the second type hold the object of the first?
+pub fn may_hold(p: Program, w: World, object: Type, value: Type) -> bool {
+    let all: Set<str> = Set.new()
+    holds(p, w, value, mut all)
+    for k in kinds(p, w, object) { if all.contains(k) { return true } }
+    false
+}

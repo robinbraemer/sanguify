@@ -1,0 +1,68 @@
+// What the adapter hands to the core: the shapes of core/model.blood, as they look in JSON.
+
+export type Type =
+  | "Unit" | "Never" | "Bool" | "Text"
+  | { readonly Number: { readonly slot: number } }
+  | { readonly Option: { readonly of: Type } }
+  | { readonly List: { readonly of: Type } }
+  | { readonly Tuple: { readonly items: ReadonlyArray<Type> } }
+  | { readonly Result: { readonly value: Type; readonly error: Type } }
+  | { readonly Named: { readonly name: string } }
+  | { readonly Action: { readonly value: Type; readonly errors: ReadonlyArray<string> } }
+
+export interface Member { readonly name: string; readonly ty: Type }
+export interface TypeDecl { readonly name: string; readonly union: boolean; readonly cases: ReadonlyArray<{ readonly name: string; readonly fields: ReadonlyArray<Member> }> }
+export interface Param { readonly id: number; readonly name: string; readonly ty: Type }
+export interface Function {
+  readonly name: string; readonly file: string; readonly line: number; readonly params: ReadonlyArray<Param>; readonly result: Type
+  readonly fails: ReadonlyArray<string>; readonly needs: ReadonlyArray<string>; readonly body: Expr; readonly constant: boolean
+}
+export interface Operation { readonly name: string; readonly params: ReadonlyArray<Member>; readonly result: Type; readonly fails: ReadonlyArray<string> }
+export interface Service { readonly name: string; readonly operations: ReadonlyArray<Operation> }
+export interface Layer { readonly name: string; readonly service: string; readonly operations: ReadonlyArray<Function> }
+export interface Program {
+  readonly name: string; readonly native: boolean; readonly types: ReadonlyArray<TypeDecl>; readonly services: ReadonlyArray<Service>
+  readonly layers: ReadonlyArray<Layer>; readonly functions: ReadonlyArray<Function>; readonly next: number
+}
+
+export interface Expr { readonly id: number; readonly line: number; readonly ty: Type; readonly kind: Kind }
+export interface Given { readonly name: string; readonly value: Expr }
+export interface Arm { readonly pattern: Pattern; readonly body: Expr }
+export interface Handler { readonly error: string; readonly bind: Param; readonly body: Expr }
+export type Pattern = "Any" | "None" | { readonly Some: { readonly bind: Param } } | { readonly Ok: { readonly bind: Param } } | { readonly Err: { readonly bind: Param } } | { readonly Case: { readonly name: string; readonly bind: Param } }
+export type Op = "Add" | "Subtract" | "Multiply" | "Divide" | "Remainder" | "Less" | "LessEqual" | "Greater" | "GreaterEqual" | "Equal" | "NotEqual" | "And" | "Or"
+export type MathOp = "Floor" | "Ceil" | "Trunc" | "Round" | "Sqrt" | "Abs" | "Max" | "Min" | "IsInteger"
+export type TextOp = "Contains" | "StartsWith" | "EndsWith" | "Split"
+
+interface Kinds {
+  Bool: { value: boolean }; Number: { text: string }; Text: { value: string }; Join: { parts: ReadonlyArray<Expr> }
+  Var: { id: number }; Field: { of: Expr; name: string }; Part: { of: Expr; at: number }; Index: { of: Expr; at: Expr }
+  Call: { name: string; args: ReadonlyArray<Expr> }; Run: { id: number }; Operation: { service: string; name: string; args: ReadonlyArray<Expr> }
+  Not: { of: Expr }; Negate: { of: Expr }; Binary: { op: Op; left: Expr; right: Expr }; Math: { op: MathOp; args: ReadonlyArray<Expr> }
+  Record: { name: string; fields: ReadonlyArray<Given>; base: Expr | null }; Case: { name: string; fields: ReadonlyArray<Given> }
+  List: { items: ReadonlyArray<{ readonly spread: boolean; readonly value: Expr }> }; Tuple: { items: ReadonlyArray<Expr> }
+  Some: { value: Expr }; Ok: { value: Expr }; Err: { value: Expr }
+  If: { cond: Expr; yes: Expr; no: Expr | null }; Match: { of: Expr; arms: ReadonlyArray<Arm> }; Default: { of: Expr; other: Expr }
+  Block: { steps: ReadonlyArray<Expr> }; Let: { bind: Param; value: Expr }; Set: { place: Expr; op: Op | null; value: Expr }; Return: { value: Expr }
+  While: { cond: Expr; body: Expr }; Count: { bind: Param; from: Expr; to: Expr; last: boolean; body: Expr }; Each: { bind: Param; of: Expr; body: Expr }
+  Append: { list: Expr; value: Expr }; Map: { of: Expr; bind: Param; body: Expr }; Filter: { of: Expr; bind: Param; body: Expr }
+  Fold: { of: Expr; start: Expr; total: Param; bind: Param; body: Expr }; AnyOf: { of: Expr; bind: Param; body: Expr }; AllOf: { of: Expr; bind: Param; body: Expr }
+  Contains: { of: Expr; value: Expr }; Length: { of: Expr }; TextLength: { of: Expr }; JoinText: { of: Expr; separator: Expr }; TextOp: { op: TextOp; of: Expr; with: Expr }
+  Print: { text: Expr }; Fail: { error: Expr }; Attempt: { body: Expr; handlers: ReadonlyArray<Handler>; rest: "Pass" | { readonly Cover: { readonly value: Expr } } }
+  Retry: { times: Expr; body: Expr }; Finally: { action: Expr; body: Expr }; Provide: { layers: ReadonlyArray<string>; body: Expr }; Sleep: { milliseconds: Expr }
+  Together: { parts: ReadonlyArray<Expr> }; EachTogether: { of: Expr; bind: Param; body: Expr; limit: Expr | null }; Race: { first: Expr; second: Expr }
+}
+export type Kind = "Unit" | "None" | "Break" | "Continue" | { readonly [K in keyof Kinds]: { readonly [P in K]: Readonly<Kinds[K]> } }[keyof Kinds]
+
+export interface Refusal { readonly file: string; readonly line: number; readonly why: string; readonly within: string }
+/** Slot 0 is an integer, slot 1 a float. */
+export interface Signature {
+  readonly name: string; readonly blood: string; readonly params: ReadonlyArray<{ readonly ty: Type; readonly changes: boolean }>; readonly result: Type
+  readonly fails: ReadonlyArray<string>; readonly needs: ReadonlyArray<string>; readonly prints: boolean
+}
+export interface Converted {
+  readonly text: string; readonly exact: boolean; readonly refused: ReadonlyArray<Refusal>
+  readonly types: ReadonlyArray<TypeDecl>; readonly functions: ReadonlyArray<Signature>
+  /** What the fields of the types are called in Blood. */
+  readonly fields: ReadonlyArray<{ readonly name: string; readonly blood: string }>
+}

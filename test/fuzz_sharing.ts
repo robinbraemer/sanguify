@@ -35,9 +35,11 @@ const fn = (i: number): string => {
 const out = path.join(import.meta.dir, "..", "out", "fuzz", `sharing${seed}.ts`)
 await Bun.write(out, `export {}\n${Array.from({ length: count }, (_, i) => fn(i)).join("\n")}\n`)
 const r = Bun.spawnSync(["bun", path.join(import.meta.dir, "compare.ts"), "--cases", "10", "--seed", String(seed), out])
-const lines = (r.stdout.toString() + r.stderr.toString()).trim().split("\n").filter((l) => !/^\w+ +(same|bump)\d+:/.test(l))
-const same = lines.filter((l) => l.startsWith("same")).length, refused = lines.filter((l) => /^skipped .*(, which changes|change of an element through \w+)$/.test(l)).length
+/** A function counts as refused only for what this test is about, in it or in its helper. */
+const WHY = /^skipped +(?:f|same|bump)(\d+): .*(, which changes|change of an element through \w+)$/
+const lines = (r.stdout.toString() + r.stderr.toString()).trim().split("\n").filter((l) => !/^same +(same|bump)\d+:/.test(l))
+const same = lines.filter((l) => l.startsWith("same")).length, refused = new Set(lines.flatMap((l) => l.match(WHY)?.[1] ?? [])).size
 const ok = same + refused === count && same > count / 10
 console.log(`sharing ${seed}: ${same} converted and same, ${refused} refused, ${count - same - refused} wrong`)
-if (!ok) for (const l of lines) if (!l.startsWith("same") && !/which changes$|change of an element/.test(l)) console.log(`  ${l.slice(0, 420)}`)
+if (!ok) for (const l of lines) if (!l.startsWith("same") && !WHY.test(l)) console.log(`  ${l.slice(0, 420)}`)
 process.exitCode = ok ? 0 : 1

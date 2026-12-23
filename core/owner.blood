@@ -1,0 +1,270 @@
+/// Follows every variable backwards from the end of a function: is its value still needed after
+/// this point, and does it still change?
+namespace core
+
+pub struct Uses {
+    /// Mentions that nothing follows, so the value can be handed over.
+    pub last: Set<u64>
+    /// Mentions of a variable that changes later on.
+    pub changing: Set<u64>
+
+    priv alive: Set<u64>
+    priv dirty: Set<u64>
+    /// Needed whatever comes next, for example by the next round of a loop. Counted, because they nest.
+    priv held: Map<u64, u64>
+    priv held_dirty: Map<u64, u64>
+    /// What is needed behind each loop around this point.
+    priv exits: Vec<(Set<u64>, Set<u64>)>
+    /// Variables that own their value.
+    priv owners: Set<u64>
+    /// Variables that only look at a part of another one, and which one.
+    pub views: Map<u64, u64>
+}
+
+pub fn Uses.of(p: Program, w: World, f: Function) -> Uses {
+    let u = Uses { last: Set.new(), changing: Set.new(), alive: Set.new(), dirty: Set.new(), held: Map.new(), held_dirty: Map.new(), exits: [], owners: Set.new(), views: Map.new() }
+    u.owned(f.body)
+    let writes: Set<u64> = Set.new()
+    f.body.written(mut writes)
+    u.looks(p, w, writes, f.body)
+    u.back(f.body)
+    u
+}
+
+priv fn Uses.owned(mut u: Uses, e: Expr) {
+    match e.kind {
+        .Let { bind, .. } => { let _ = u.owners.insert(bind.id) }
+        .Fold { total, .. } => { let _ = u.owners.insert(total.id) }
+        .Attempt { handlers, .. } => { for h in handlers { let _ = u.owners.insert(h.bind.id) } }
+        // what is taken out of a value nobody else has
+        .Match { of, arms } => { if !is_place(of) { for a in arms { if a.pattern.bound() is .Some(b) { let _ = u.owners.insert(b.id) } } } }
+        _ => {}
+    }
+    each_child(e, { c => u.owned(c) })
+}
+
+/// Variables that get another value or change in place.
+priv fn Expr.written(e: Expr, mut out: Set<u64>) {
+    if changed(e) is .Some(x) && root(x) is .Some(id) { let _ = out.insert(id) }
+    if e.kind is .Set { place, .. } && place.kind is .Var(id) { let _ = out.insert(id) }
+    each_child(e, { c => c.written(mut out) })
+}
+
+/// `let lines = order.lines` needs no copy as long as neither side is written.
+priv fn Uses.looks(mut u: Uses, p: Program, w: World, writes: Set<u64>, e: Expr) {
+    if e.kind is .Let { bind, value } && is_place(value) && !(value.kind is .Var(_)) && !w.copies(p, value.ty) && root(value) is .Some(from) {
+        if !writes.contains(bind.id) && !writes.contains(from) {
+            let _ = u.owners.remove(bind.id)
+            u.views.insert(bind.id, u.views.lookup(from) ?? from)
+        }
+    }
+    each_child(e, { c => u.looks(p, w, writes, c) })
+}
+
+/// What a piece of code mentions and changes, apart from its own variables.
+priv struct Outside { used: Set<u64>, dirty: Set<u64>, own: Set<u64> }
+
+priv fn outside(e: Expr) -> Outside {
+    let o = Outside { used: Set.new(), dirty: Set.new(), own: Set.new() }
+    o.see(e)
+    for id in o.own.items() {
+        let _ = o.used.remove(id)
+        let _ = o.dirty.remove(id)
+    }
+    o
+}
+
+priv fn Outside.see(mut o: Outside, e: Expr) {
+    for b in binds(e) { let _ = o.own.insert(b.id) }
+    match e.kind {
+        .Var { id } => { let _ = o.used.insert(id) }
+        .Run { id } => { let _ = o.used.insert(id) }
+        _ => {}
+    }
+    if changed(e) is .Some(x) && x.kind is .Var(id) { let _ = o.dirty.insert(id) }
+    each_child(e, { c => o.see(c) })
+}
+
+priv fn hold(mut m: Map<u64, u64>, ids: Set<u64>, by: i64) {
+    for id in ids.items_view() { m.insert(id, ((m.lookup(id) ?? 0).to_i64() + by).to_u64()) }
+}
+
+priv fn add(mut to: Set<u64>, from: Set<u64>) { for id in from.items_view() { let _ = to.insert(id) } }
+
+const NOBODY: u64 = 0xffffffff
+
+/// Code that may run again, or at the same time as something else.
+priv fn Uses.again(mut u: Uses, body: Expr, renewed: u64 = NOBODY) {
+    let o = outside(body)
+    let _ = o.used.remove(renewed)
+    hold(mut u.held, o.used, 1)
+    hold(mut u.held_dirty, o.dirty, 1)
+    u.exits.push((u.alive.clone(), u.dirty.clone()))
+    u.back(body)
+    let _ = u.exits.pop() ?? (Set.new(), Set.new())
+    hold(mut u.held, o.used, -1)
+    hold(mut u.held_dirty, o.dirty, -1)
+    add(mut u.alive, o.used)
+    add(mut u.dirty, o.dirty)
+}
+
+/// Code that may not run at all: whatever is needed without it stays needed.
+priv fn Uses.maybe(mut u: Uses, e: Expr) {
+    let alive = u.alive.clone()
+    let dirty = u.dirty.clone()
+    u.back(e)
+    add(mut u.alive, alive)
+    add(mut u.dirty, dirty)
+}
+
+/// Exactly one of several pieces runs. `parts` calls its argument with each.
+priv fn Uses.one_of(mut u: Uses, count: u64, part: |u64| -> Option<Expr>) {
+    let alive = u.alive.clone()
+    let dirty = u.dirty.clone()
+    let all_alive: Set<u64> = Set.new()
+    let all_dirty: Set<u64> = Set.new()
+    for i in 0..count {
+        u.alive = alive.clone()
+        u.dirty = dirty.clone()
+        if part(i) is .Some(e) { u.back(e) }
+        add(mut all_alive, u.alive)
+        add(mut all_dirty, u.dirty)
+    }
+    u.alive = all_alive
+    u.dirty = all_dirty
+}
+
+priv fn Uses.back(mut u: Uses, e: Expr) {
+    match e.kind {
+        .Var { id } => {
+            if (u.held_dirty.lookup(id) ?? 0) > 0 || u.dirty.contains(id) { let _ = u.changing.insert(e.id) }
+            let free = u.owners.contains(id) && !u.alive.contains(id) && (u.held.lookup(id) ?? 0) == 0
+            if free { let _ = u.last.insert(e.id) }
+            let _ = u.alive.insert(id)
+            // whoever is looked at has to stay
+            if u.views.lookup(id) is .Some(from) { let _ = u.alive.insert(from) }
+        }
+        .Let { bind, value } => {
+            let _ = u.alive.remove(bind.id)
+            let _ = u.dirty.remove(bind.id)
+            u.back(value)
+        }
+        .Set { place, op, value } => {
+            if place.kind is .Var(id) {
+                if op.is_none() { let _ = u.alive.remove(id) } else { let _ = u.alive.insert(id) }
+            } else {
+                u.back(place)
+                if changed(e) is .Some(x) && x.kind is .Var(id) { let _ = u.dirty.insert(id) }
+            }
+            u.back(value)
+        }
+        .Append { list, value } => {
+            u.back(list)
+            if list.kind is .Var(id) { let _ = u.dirty.insert(id) }
+            u.back(value)
+        }
+        .Return { value } => {
+            u.alive = Set.new()
+            u.dirty = Set.new()
+            u.back(value)
+        }
+        .Fail { error } => {
+            u.alive = Set.new()
+            u.dirty = Set.new()
+            u.back(error)
+        }
+        .Break | .Continue => {
+            if u.exits.len() > 0 {
+                let (alive, dirty) = u.exits[u.exits.len() - 1].clone()
+                u.alive = alive
+                u.dirty = dirty
+            }
+        }
+        .If { cond, yes, no } => {
+            u.one_of(2, { i => if i == 0 { .Some(yes.clone()) } else { no.clone() } })
+            u.back(cond)
+        }
+        .Match { of, arms } => {
+            u.one_of(arms.len(), { i => .Some(arms[i].body.clone()) })
+            u.back(of)
+        }
+        .Default { of, other } => {
+            u.maybe(other)
+            u.back(of)
+        }
+        .Binary { op, left, right } => {
+            if op is .And || op is .Or { u.maybe(right) } else { u.back(right) }
+            u.back(left)
+        }
+        .While { cond, body } => {
+            u.again(body)
+            u.again(cond)
+        }
+        .Count { from, to, body, .. } => {
+            u.again(body)
+            u.back(to)
+            u.back(from)
+        }
+        .Each { of, body, .. } => { u.loop_over(of, body) }
+        .Map { of, body, .. } => { u.loop_over(of, body) }
+        .Filter { of, body, .. } => { u.loop_over(of, body) }
+        .AnyOf { of, body, .. } => { u.loop_over(of, body) }
+        .AllOf { of, body, .. } => { u.loop_over(of, body) }
+        .Fold { of, start, total, body, .. } => {
+            // every round ends with a new total
+            u.again(body, total.id)
+            u.back(start)
+            u.back(of)
+        }
+        .EachTogether { of, body, limit, .. } => {
+            u.again(body)
+            if limit is .Some(l) { u.back(l) }
+            u.back(of)
+        }
+        .Retry { times, body } => {
+            u.again(body)
+            u.back(times)
+        }
+        .Together { parts } => { for x in parts { u.again(x) } }
+        .Race { first, second } => {
+            u.again(second)
+            u.again(first)
+        }
+        .Attempt { body, handlers, rest } => {
+            // the body can end anywhere and go on in a handler
+            let n = handlers.len()
+            u.one_of(n + 2, { i => if i < n { .Some(handlers[i].body.clone()) } else if i == n && rest is .Cover(v) { .Some(v.clone()) } else { .None } })
+            let after = u.alive.clone()
+            let after_dirty = u.dirty.clone()
+            hold(mut u.held, after, 1)
+            hold(mut u.held_dirty, after_dirty, 1)
+            u.back(body)
+            hold(mut u.held, after, -1)
+            hold(mut u.held_dirty, after_dirty, -1)
+        }
+        .Finally { action, body } => {
+            u.back(action)
+            let o = outside(action)
+            hold(mut u.held, o.used, 1)
+            u.back(body)
+            hold(mut u.held, o.used, -1)
+        }
+        _ => { each_child_back(e, { c => u.back(c) }) }
+    }
+}
+
+priv fn Uses.loop_over(mut u: Uses, of: Expr, body: Expr) {
+    // the list stays borrowed while the loop runs
+    let o = outside(of)
+    hold(mut u.held, o.used, 1)
+    u.again(body)
+    hold(mut u.held, o.used, -1)
+    u.back(of)
+}
+
+/// Does the function change what a parameter refers to?
+pub fn changes(f: Function, id: u64) -> bool {
+    let all: Set<u64> = Set.new()
+    f.body.written(mut all)
+    all.contains(id)
+}

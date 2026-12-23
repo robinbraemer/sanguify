@@ -1,72 +1,46 @@
 namespace orders
 
-pub service Stock {
-    fn available(sku: str) -> i64
-}
+@derive(Eq)
+pub struct OutOfStock { sku: str, missing: i64 }
 
-@derive(Eq) pub struct OutOfStock { sku: str, missing: i64 }
+@derive(Copy, Eq)
+pub struct EmptyOrder {}
 
-@derive(Copy, Eq) pub struct EmptyOrder {}
+@derive(Eq)
+pub struct Line { item: Item, quantity: i64 }
 
-@derive(Eq) pub struct Line { item: Item, quantity: i64 }
+@derive(Eq)
+pub struct Item { sku: str, price: f64 }
 
-@derive(Eq) pub struct Item { sku: str, price: f64 }
-
-@derive(Copy, Eq) pub enum Discount {
+@derive(Copy, Eq)
+pub enum Discount {
     Percent { percent: i64 }
     Fixed { amount: i64 }
 }
 
+pub service Stock {
+    fn available(sku: str) -> i64
+}
+
 pub layer StockLive: Stock {
-    fn available(sku: str) -> i64 {
-        std.utf16.utf8_to_utf16(sku).len().to_i64() * 10
+    fn available(sku: str) -> i64 { std.utf16.utf8_to_utf16(sku).len().to_i64() * 10 }
+}
+
+fn discounted(total: f64, discount: Discount) -> f64 {
+    match discount {
+        .Percent { percent } => total - total * percent.to_f64() / 100.0,
+        .Fixed { amount } => std.f64.maximum(0.0, total - amount.to_f64()),
     }
 }
 
-fn program() needs { Stock, std.sys.Stdio, std.tasks.Tasks } fails { EmptyOrder, OutOfStock } {
-    let lines: Vec<Line> = []
-    for i in 1i64..=4 {
-        lines.push(Line { item: Item { sku: "item-${i}", price: i.to_f64() * 2.5 }, quantity: i * 3 })
-    }
-    let count = lines.len().to_i64()
-    let total = checkout(lines, Discount.Percent { percent: 10 })?
-    std.sys.Stdio.write_out("${count} lines, total ${exact.number(total)}\n") ?? ()
-    let best: str = match cheapest(lines) { .Some(line) => line.item.sku.clone(), .None => "nothing" }
-    std.sys.Stdio.write_out("cheapest: ${best}\n") ?? ()
-    lines.push(Line { item: Item { sku: "x", price: 1.0 }, quantity: 99 })
-    let again: str = try {
-        let sum = checkout(lines, Discount.Fixed { amount: 5 })?
-        "total ${exact.number(sum)}"
-    } catch {
-        OutOfStock { sku, missing } => "${sku} is missing ${missing}",
-        EmptyOrder { .. } => "empty",
-    }
-    std.sys.Stdio.write_out("${again}\n") ?? ()
-}
-
-fn checkout(lines: Vec<Line>, discount: Discount) -> f64 needs { Stock, std.tasks.Tasks } fails { EmptyOrder, OutOfStock } {
-    if lines.len().to_i64() == 0 {
-        fail EmptyOrder {}
-    }
-    let amounts: Vec<f64> = {
-        let out: Vec<f64> = Vec.with_capacity(lines.len())
-        let failed: Option<OutOfStock> = .None
-        scope(max_concurrency = 4) {
-            let tasks = Vec.new_linear<std.tasks.Task<f64, OutOfStock>>()
-            for i in 0..lines.len() { tasks.push_linear(fork { reserve(lines[i])? }) }
-            tasks.drain_with { move t => match std.tasks.Task.join(move t) { .Ok(r) => { out.push(move r) }, .Err(e) => { if failed.is_none() { failed = .Some(move e) } } } }
+fn cheapest(lines: Vec<Line>) -> Option<Line> {
+    let best: Option<Line> = .None
+    for line in lines {
+        if best.is_none() || best is .Some(best_value) && line.item.price < best_value.item.price {
+            best = .Some(line.clone())
         }
-        if move failed is .Some(e) { fail e }
-        out
     }
-    let total: f64 = {
-        let sum: f64 = 0.0
-        for x in amounts {
-            sum = sum + x
-        }
-        sum
-    }
-    discounted(total, discount)
+    best
 }
 
 fn reserve(line: Line) -> f64 needs { Stock } fails { OutOfStock } {
@@ -77,29 +51,47 @@ fn reserve(line: Line) -> f64 needs { Stock } fails { OutOfStock } {
     line.item.price * line.quantity.to_f64()
 }
 
-fn discounted(total: f64, discount: Discount) -> f64 {
-    match discount {
-        .Percent { percent } => {
-            total - ((total * percent.to_f64()) / 100.0)
-        }
-        .Fixed { amount } => {
-            std.f64.maximum(0.0f64, total - amount.to_f64())
-        }
+fn checkout(lines: Vec<Line>, discount: Discount) -> f64 needs { Stock, std.tasks.Tasks } fails { EmptyOrder, OutOfStock } {
+    if lines.len() == 0 { fail EmptyOrder {} }
+    let amounts: Vec<f64> = Vec.with_capacity(lines.len())
+    let failed: Option<OutOfStock> = .None
+    scope(max_concurrency = 4) {
+        let tasks = Vec.new_linear<std.tasks.Task<f64, OutOfStock>>()
+        for i in 0..lines.len() { tasks.push_linear(fork { reserve(lines[i])? }) }
+        tasks.drain_with({ move task =>
+            match std.tasks.Task.join(move task) {
+                .Ok(r) => amounts.push(move r),
+                .Err(e) => if failed.is_none() { failed = .Some(move e) },
+            }
+        })
     }
+    if move failed is .Some(e) { fail e }
+    let total: f64 = 0.0
+    for x in amounts { total += x }
+    discounted(total, discount)
 }
 
-fn cheapest(lines: Vec<Line>) -> Option<Line> {
-    let best: Option<Line> = .None
-    for line in lines {
-        if match best { .Some(best_value) => line.item.price < best_value.item.price, .None => true } {
-            best = .Some(line.clone())
-        }
+fn program() needs { Stock, std.sys.Stdio, std.tasks.Tasks } fails { EmptyOrder, OutOfStock } {
+    let lines: Vec<Line> = []
+    for i in 1i64..=4 {
+        lines.push(Line { item: Item { sku: "item-$i", price: i.to_f64() * 2.5 }, quantity: i * 3 })
     }
-    best
+    let count = lines.len().to_i64()
+    let total = checkout(lines, Discount.Percent { percent: 10 })?
+    std.sys.Stdio.write_out("$count lines, total ${exact.number(total)}\n") ?? ()
+    let best = match cheapest(lines) { .Some(line) => line.item.sku.clone(), .None => "nothing" }
+    std.sys.Stdio.write_out("cheapest: $best\n") ?? ()
+    lines.push(Line { item: Item { sku: "x", price: 1.0 }, quantity: 99 })
+    let again = try {
+        let sum = checkout(lines, Discount.Fixed { amount: 5 })?
+        "total ${exact.number(sum)}"
+    } catch {
+        OutOfStock { sku, missing } => "$sku is missing $missing",
+        EmptyOrder { .. } => "empty",
+    }
+    std.sys.Stdio.write_out("$again\n") ?? ()
 }
 
 pub fn main() needs { std.sys.Stdio } fails { EmptyOrder, OutOfStock } {
-    provide { std.tasks.PoolTasks } {
-        provide { StockLive } { program()? }
-    }
+    provide { std.tasks.PoolTasks, StockLive } { program()? }
 }

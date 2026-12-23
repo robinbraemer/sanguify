@@ -1,0 +1,244 @@
+/// What an adapter hands over: a program without anything of its source language. Effects are
+/// already direct calls, methods of the standard library are named by what they do.
+///
+/// `src/model.ts` holds the same shapes. JSON writes a variant as `{"Name": {fields}}`, one
+/// without fields as `"Name"`.
+namespace core
+
+@derive(std.Json, Eq)
+pub struct Program {
+    pub name: str
+    /// Floats print the way Blood prints them, not the way JavaScript does.
+    pub native: bool
+    pub types: Vec<TypeDecl>
+    pub services: Vec<Service>
+    pub layers: Vec<Layer>
+    pub functions: Vec<Function>
+    /// Ids from here on are free.
+    pub next: u64
+}
+
+@derive(std.Json, Eq)
+pub enum Type {
+    Unit
+    /// Code that doesn't come back.
+    Never
+    Bool
+    /// Integer or float. The core decides, one decision for every slot.
+    Number { slot: u64 }
+    Text
+    Option { of: Type }
+    List { of: Type }
+    Tuple { items: Vec<Type> }
+    Result { value: Type, error: Type }
+    Named { name: str }
+    /// A piece of work a function gets passed.
+    Action { value: Type, errors: Vec<str> }
+}
+
+@derive(std.Json, Eq)
+pub struct Member { pub name: str, pub ty: Type }
+
+@derive(std.Json, Eq)
+pub struct Case { pub name: str, pub fields: Vec<Member> }
+
+/// A record has one case with its own name.
+@derive(std.Json, Eq)
+pub struct TypeDecl { pub name: str, pub union: bool, pub cases: Vec<Case> }
+
+@derive(std.Json, Eq)
+pub struct Param { pub id: u64, pub name: str, pub ty: Type }
+
+@derive(std.Json, Eq)
+pub struct Function {
+    pub name: str
+    pub file: str
+    pub line: u64
+    pub params: Vec<Param>
+    pub result: Type
+    pub fails: Vec<str>
+    pub needs: Vec<str>
+    pub body: Expr
+    /// A value with a name, not something to call.
+    pub constant: bool
+}
+
+@derive(std.Json, Eq)
+pub struct Operation { pub name: str, pub params: Vec<Member>, pub result: Type, pub fails: Vec<str> }
+
+@derive(std.Json, Eq)
+pub struct Service { pub name: str, pub operations: Vec<Operation> }
+
+@derive(std.Json, Eq)
+pub struct Layer { pub name: str, pub service: str, pub operations: Vec<Function> }
+
+/// `id` is unique in the program.
+@derive(std.Json, Eq)
+pub struct Expr { pub id: u64, pub line: u64, pub ty: Type, pub kind: Kind }
+
+@derive(std.Json, Eq)
+pub struct Given { pub name: str, pub value: Expr }
+
+@derive(std.Json, Eq)
+pub struct Item { pub spread: bool, pub value: Expr }
+
+@derive(std.Json, Eq)
+pub struct Arm { pub pattern: Pattern, pub body: Expr }
+
+@derive(std.Json, Eq)
+pub struct Handler { pub error: str, pub bind: Param, pub body: Expr }
+
+/// Names a value that is only looked at.
+@derive(std.Json, Eq)
+pub enum Pattern {
+    Any
+    None
+    Some { bind: Param }
+    Ok { bind: Param }
+    Err { bind: Param }
+    /// The whole case. The type of `bind` is `Union.Case`.
+    Case { name: str, bind: Param }
+}
+
+@derive(std.Json, Eq, Copy)
+pub enum Op { Add, Subtract, Multiply, Divide, Remainder, Less, LessEqual, Greater, GreaterEqual, Equal, NotEqual, And, Or }
+
+@derive(std.Json, Eq, Copy)
+pub enum MathOp {
+    Floor
+    Ceil
+    Trunc
+    /// Halves go up, also the negative ones.
+    Round
+    Sqrt
+    Abs
+    /// NaN wins, and -0 is below 0.
+    Max
+    Min
+    IsInteger
+}
+
+@derive(std.Json, Eq, Copy)
+pub enum TextOp { Contains, StartsWith, EndsWith, Split }
+
+/// What happens to the errors no handler names.
+@derive(std.Json, Eq)
+pub enum Rest { Pass, Cover { value: Expr } }
+
+@derive(Eq)
+pub enum Kind {
+    Unit
+    Bool { value: bool }
+    /// Decimal text, as short as it can be.
+    Number { text: str }
+    Text { value: str }
+    /// Text put together from its parts.
+    Join { parts: Vec<Expr> }
+    Var { id: u64 }
+    Field { of: Expr, name: str }
+    /// Of a tuple.
+    Part { of: Expr, at: u64 }
+    Index { of: Expr, at: Expr }
+
+    Call { name: str, args: Vec<Expr> }
+    /// Runs the work passed in as a parameter.
+    Run { id: u64 }
+    Operation { service: str, name: str, args: Vec<Expr> }
+
+    Not { of: Expr }
+    Negate { of: Expr }
+    Binary { op: Op, left: Expr, right: Expr }
+    Math { op: MathOp, args: Vec<Expr> }
+
+    Record { name: str, fields: Vec<Given>, base: Option<Expr> }
+    Case { name: str, fields: Vec<Given> }
+    List { items: Vec<Item> }
+    Tuple { items: Vec<Expr> }
+    None
+    Some { value: Expr }
+    Ok { value: Expr }
+    Err { value: Expr }
+
+    If { cond: Expr, yes: Expr, no: Option<Expr> }
+    Match { of: Expr, arms: Vec<Arm> }
+    /// The value of an option, or `other`.
+    Default { of: Expr, other: Expr }
+    /// The value is the last step's.
+    Block { steps: Vec<Expr> }
+    Let { bind: Param, value: Expr }
+    /// `place = value`, or `place op= value`.
+    Set { place: Expr, op: Option<Op>, value: Expr }
+    Return { value: Expr }
+    Break
+    Continue
+    While { cond: Expr, body: Expr }
+    /// `from` up to `to`, with it if `last`.
+    Count { bind: Param, from: Expr, to: Expr, last: bool, body: Expr }
+    Each { bind: Param, of: Expr, body: Expr }
+
+    Append { list: Expr, value: Expr }
+    Map { of: Expr, bind: Param, body: Expr }
+    Filter { of: Expr, bind: Param, body: Expr }
+    Fold { of: Expr, start: Expr, total: Param, bind: Param, body: Expr }
+    AnyOf { of: Expr, bind: Param, body: Expr }
+    AllOf { of: Expr, bind: Param, body: Expr }
+    Contains { of: Expr, value: Expr }
+    Length { of: Expr }
+    /// UTF-16 units.
+    TextLength { of: Expr }
+    JoinText { of: Expr, separator: Expr }
+    TextOp { op: TextOp, of: Expr, with: Expr }
+
+    Print { text: Expr }
+    Fail { error: Expr }
+    Attempt { body: Expr, handlers: Vec<Handler>, rest: Rest }
+    /// Again after a failure, at most `times`.
+    Retry { times: Expr, body: Expr }
+    Finally { action: Expr, body: Expr }
+    Provide { layers: Vec<str>, body: Expr }
+    Sleep { milliseconds: Expr }
+    /// All at the same time. The results stay in order, the first failure ends the rest.
+    Together { parts: Vec<Expr> }
+    EachTogether { of: Expr, bind: Param, body: Expr, limit: Option<Expr> }
+    /// The first one to end counts, with its value or its failure. The other is stopped.
+    Race { first: Expr, second: Expr }
+}
+
+@derive(std.Json, Eq)
+pub struct Refusal {
+    pub file: str
+    pub line: u64
+    pub why: str
+    /// The function or layer it is in.
+    pub within: str
+}
+
+/// What the comparison needs to call a converted function. Slot 0 is an integer, slot 1 a float.
+@derive(std.Json, Eq)
+pub struct Signature {
+    pub name: str
+    pub blood: str
+    pub params: Vec<Argument>
+    pub result: Type
+    pub fails: Vec<str>
+    pub needs: Vec<str>
+    pub prints: bool
+}
+
+@derive(std.Json, Eq)
+pub struct Argument { pub ty: Type, pub changes: bool }
+
+@derive(std.Json, Eq)
+pub struct Converted {
+    pub text: str
+    /// Needs the package that writes floats the way JavaScript does.
+    pub exact: bool
+    pub refused: Vec<Refusal>
+    pub types: Vec<TypeDecl>
+    pub functions: Vec<Signature>
+    /// What the fields of the types are called in Blood.
+    pub fields: Vec<Renamed>
+}
+
+@derive(std.Json, Eq)
+pub struct Renamed { pub name: str, pub blood: str }

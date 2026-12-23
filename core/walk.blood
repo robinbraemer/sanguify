@@ -1,0 +1,247 @@
+/// Looking things up in a program and going through its code.
+namespace core
+
+/// Where the names of a program lead.
+pub struct World {
+    pub functions: Map<str, u64>
+    pub types: Map<str, u64>
+    pub services: Map<str, u64>
+    /// The type of everything that has a name in the code.
+    pub binds: Map<u64, Type>
+}
+
+pub fn World.of(p: Program) -> World {
+    let w = World { functions: Map.new(), types: Map.new(), services: Map.new(), binds: Map.new() }
+    for i in 0..p.types.len() {
+        w.types.insert(p.types[i].name.clone(), i)
+        if p.types[i].union { for x in p.types[i].cases { w.types.insert("${p.types[i].name}.${x.name}", i) } }
+    }
+    for i in 0..p.services.len() { w.services.insert(p.services[i].name.clone(), i) }
+    for i in 0..p.functions.len() {
+        w.functions.insert(p.functions[i].name.clone(), i)
+        bind_all(p.functions[i], mut w.binds)
+    }
+    for l in p.layers { for f in l.operations { bind_all(f, mut w.binds) } }
+    w
+}
+
+priv fn bind_all(f: Function, mut out: Map<u64, Type>) {
+    for x in f.params { out.insert(x.id, x.ty.clone()) }
+    f.body.bind_in(mut out)
+}
+
+priv fn Expr.bind_in(e: Expr, mut out: Map<u64, Type>) {
+    for b in binds(e) { out.insert(b.id, b.ty.clone()) }
+    each_child(e, { c => c.bind_in(mut out) })
+}
+
+pub fn World.function(w: World, p: Program, name: str) -> view Function from { p } { p.functions[w.functions.lookup(name) ?? 0] }
+
+pub fn World.decl(w: World, p: Program, name: str) -> view TypeDecl from { p } { p.types[w.types.lookup(name) ?? 0] }
+
+pub fn World.operation(w: World, p: Program, service: str, name: str) -> view Operation from { p } {
+    let of = p.services[w.services.lookup(service) ?? 0]
+    for i in 0..of.operations.len() { if of.operations[i].name == name { return of.operations[i] } }
+    of.operations[0]
+}
+
+/// The fields of a record, or of one case of a union, whose type may be `Union.Case`.
+pub fn World.fields(w: World, p: Program, name: str, case: str) -> view Vec<Member> from { p } {
+    let of = p.types[w.types.lookup(name) ?? 0]
+    let wanted = if name.contains(".") { after_dot(name) } else { case.clone() }
+    for i in 0..of.cases.len() { if of.cases[i].name == wanted { return of.cases[i].fields } }
+    of.cases[0].fields
+}
+
+pub fn after_dot(path: str) -> str {
+    let parts = path.split(".")
+    parts[parts.len() - 1].clone()
+}
+
+/// What an expression names itself, without its children.
+pub fn binds(e: Expr) -> Vec<Param> {
+    match e.kind {
+        .Let { bind, .. } => [bind.clone()],
+        .Count { bind, .. } => [bind.clone()],
+        .Each { bind, .. } => [bind.clone()],
+        .Map { bind, .. } => [bind.clone()],
+        .Filter { bind, .. } => [bind.clone()],
+        .AnyOf { bind, .. } => [bind.clone()],
+        .AllOf { bind, .. } => [bind.clone()],
+        .EachTogether { bind, .. } => [bind.clone()],
+        .Fold { total, bind, .. } => [total.clone(), bind.clone()],
+        .Attempt { handlers, .. } => [h.bind.clone() for h in handlers],
+        .Match { arms, .. } => {
+            let out: Vec<Param> = []
+            for a in arms { if a.pattern.bound() is .Some(b) { out.push(b.clone()) } }
+            out
+        }
+        _ => [],
+    }
+}
+
+pub fn Pattern.bound(p: Pattern) -> Option<Param> {
+    match p {
+        .Some { bind } => .Some(bind.clone()),
+        .Ok { bind } => .Some(bind.clone()),
+        .Err { bind } => .Some(bind.clone()),
+        .Case { bind, .. } => .Some(bind.clone()),
+        .Any => .None,
+        .None => .None,
+    }
+}
+
+/// The direct children in the order they run.
+pub fn each_child(e: Expr, f: |Expr| -> ()) {
+    match e.kind {
+        .Unit => {}
+        .Bool { .. } => {}
+        .Number { .. } => {}
+        .Text { .. } => {}
+        .Var { .. } => {}
+        .Run { .. } => {}
+        .None => {}
+        .Break => {}
+        .Continue => {}
+        .Join { parts } => { for x in parts { f(x) } }
+        .Field { of, .. } => { f(of) }
+        .Part { of, .. } => { f(of) }
+        .Index { of, at } => { f(of); f(at) }
+        .Call { args, .. } => { for x in args { f(x) } }
+        .Operation { args, .. } => { for x in args { f(x) } }
+        .Not { of } => { f(of) }
+        .Negate { of } => { f(of) }
+        .Binary { left, right, .. } => { f(left); f(right) }
+        .Math { args, .. } => { for x in args { f(x) } }
+        .Record { fields, base, .. } => {
+            for x in fields { f(x.value) }
+            if base is .Some(b) { f(b) }
+        }
+        .Case { fields, .. } => { for x in fields { f(x.value) } }
+        .List { items } => { for x in items { f(x.value) } }
+        .Tuple { items } => { for x in items { f(x) } }
+        .Some { value } => { f(value) }
+        .Ok { value } => { f(value) }
+        .Err { value } => { f(value) }
+        .If { cond, yes, no } => {
+            f(cond)
+            f(yes)
+            if no is .Some(n) { f(n) }
+        }
+        .Match { of, arms } => {
+            f(of)
+            for a in arms { f(a.body) }
+        }
+        .Default { of, other } => { f(of); f(other) }
+        .Block { steps } => { for x in steps { f(x) } }
+        .Let { value, .. } => { f(value) }
+        .Set { place, value, .. } => { f(value); f(place) }
+        .Return { value } => { f(value) }
+        .While { cond, body } => { f(cond); f(body) }
+        .Count { from, to, body, .. } => { f(from); f(to); f(body) }
+        .Each { of, body, .. } => { f(of); f(body) }
+        .Append { list, value } => { f(value); f(list) }
+        .Map { of, body, .. } => { f(of); f(body) }
+        .Filter { of, body, .. } => { f(of); f(body) }
+        .Fold { of, start, body, .. } => { f(of); f(start); f(body) }
+        .AnyOf { of, body, .. } => { f(of); f(body) }
+        .AllOf { of, body, .. } => { f(of); f(body) }
+        .Contains { of, value } => { f(of); f(value) }
+        .Length { of } => { f(of) }
+        .TextLength { of } => { f(of) }
+        .JoinText { of, separator } => { f(of); f(separator) }
+        .TextOp { of, with, .. } => { f(of); f(with) }
+        .Print { text } => { f(text) }
+        .Fail { error } => { f(error) }
+        .Attempt { body, handlers, rest } => {
+            f(body)
+            for h in handlers { f(h.body) }
+            if rest is .Cover(v) { f(v) }
+        }
+        .Retry { times, body } => { f(times); f(body) }
+        .Finally { action, body } => { f(body); f(action) }
+        .Provide { body, .. } => { f(body) }
+        .Sleep { milliseconds } => { f(milliseconds) }
+        .Together { parts } => { for x in parts { f(x) } }
+        .EachTogether { of, body, limit, .. } => {
+            f(of)
+            if limit is .Some(l) { f(l) }
+            f(body)
+        }
+        .Race { first, second } => { f(first); f(second) }
+    }
+}
+
+pub fn any_child(e: Expr, is: |Expr| -> bool) -> bool {
+    let hit = false
+    each_child(e, { c =>
+        if !hit { hit = is(c) }
+    })
+    hit
+}
+
+pub fn all_children(e: Expr, is: |Expr| -> bool) -> bool { !any_child(e, { c => !is(c) }) }
+
+/// The direct children, the last one first.
+pub fn each_child_back(e: Expr, f: |Expr| -> ()) {
+    let count: u64 = 0
+    each_child(e, { _ => count += 1 })
+    for i in 0..count { nth_child(e, count - 1 - i, f) }
+}
+
+priv fn nth_child(e: Expr, n: u64, f: |Expr| -> ()) {
+    let at: u64 = 0
+    each_child(e, { c =>
+        if at == n { f(c) }
+        at += 1
+    })
+}
+
+/// The variable a place belongs to: `a` for `a.b[0].c`.
+pub fn root(e: Expr) -> Option<u64> {
+    match e.kind {
+        .Var { id } => .Some(id),
+        .Field { of, .. } => root(of),
+        .Part { of, .. } => root(of),
+        .Index { of, .. } => root(of),
+        _ => .None,
+    }
+}
+
+pub fn is_place(e: Expr) -> bool { e.kind is .Var(_) || e.kind is .Field { .. } || e.kind is .Part { .. } || e.kind is .Index { .. } }
+
+/// The object an expression changes in place.
+pub fn changed(e: Expr) -> Option<Expr> {
+    match e.kind {
+        .Append { list, .. } => .Some(list.clone()),
+        .Set { place, .. } => match place.kind {
+            .Field { of, .. } => .Some(of.clone()),
+            .Index { of, .. } => .Some(of.clone()),
+            .Part { of, .. } => .Some(of.clone()),
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+/// Is a value of this type copied bit by bit, without an owner?
+pub fn World.copies(w: World, p: Program, t: Type) -> bool {
+    match t {
+        .Unit | .Never | .Bool | .Number(_) => true,
+        .Option(of) => w.copies(p, of),
+        .Named(name) => {
+            for c in w.decl(p, name).cases {
+                if c.fields.len() > 8 { return false }
+                for m in c.fields { if !w.copies(p, m.ty) { return false } }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The same fields as a list of their own.
+pub fn World.members(w: World, p: Program, name: str, case: str) -> Vec<Member> {
+    let of = w.fields(p, name, case)
+    [of[i].clone() for i in 0..of.len()]
+}

@@ -1,0 +1,199 @@
+/// Turns a program into the text of a Blood file.
+namespace core
+
+const STDIO: str = "std.sys.Stdio"
+const TASKS: str = "std.tasks.Tasks"
+
+pub fn convert(p: Program) -> Converted {
+    let w = World.of(p)
+    let c = Writer { p: p.clone(), n: Numbers.decide(p, w), s: Sharing.of(p, w), names: names(p), w: w }
+    let extras = Extras.of(c)
+    let out = Converted { text: "namespace ${p.name}\n", exact: false, refused: [], types: [c.decl(d) for d in p.types], functions: [], fields: [] }
+    for d in p.types { for x in d.cases { for m in x.fields { out.fields.push(Renamed { name: m.name.clone(), blood: snake(m.name) }) } } }
+    // where a function starts to number its own variables
+    let next = p.next + 2
+    let forks = false
+    for d in p.types { out.text.push("\n${c.type_text(d)}") }
+    for s in p.services { out.text.push("\n${c.service_text(s)}") }
+    for l in p.layers {
+        let needs = extras.of_layer(l.name)
+        out.text.push("\npub layer ${l.name}: ${l.service}${row("needs", needs)} {\n")
+        if needs.contains(TASKS) { forks = true }
+        for f in l.operations { out.text.push(c.function_text(f, l.name, 1, false, false, [], next, mut out)) }
+        out.text.push("}\n")
+    }
+    for f in p.functions {
+        let needs = extras.of_function(f)
+        out.text.push("\n${c.function_text(f, f.name, 0, f.name == "main", forks, needs, next, mut out)}")
+        out.functions.push(Signature {
+            name: f.name.clone(), blood: c.names.lookup(f.name) ?? "",
+            params: [Argument { ty: c.settled(x.ty), changes: changes(f, x.id) } for x in f.params], result: c.settled(f.result),
+            fails: f.fails.clone(), needs: f.needs.clone(), prints: needs.contains(STDIO),
+        })
+    }
+    out
+}
+
+/// Every function gets a name of its own.
+priv fn names(p: Program) -> Map<str, str> {
+    let used: Set<str> = Set.new()
+    let out: Map<str, str> = Map.new()
+    for f in p.functions {
+        let name = if f.name == "main" { "main" } else if f.constant && is_literal(f.body) { std.text.ascii_upper_str(snake(f.name)) } else { snake(f.name) }
+        while used.contains(name) { name.push("_") }
+        let _ = used.insert(name.clone())
+        out.insert(f.name.clone(), name)
+    }
+    out
+}
+
+priv fn is_literal(e: Expr) -> bool {
+    match e.kind {
+        .Number(_) | .Text(_) | .Bool(_) => true,
+        .Negate(of) => is_literal(of),
+        _ => false,
+    }
+}
+
+/// `needs { A, B }`, or nothing.
+priv fn row(word: str, names: Vec<str>) -> str { if names.len() == 0 { "" } else { " $word { ${std.text.join(names, ", ")} }" } }
+
+// ---------------------------------------------------------------- types
+
+/// Slot 0 stands for integers and slot 1 for floats.
+priv fn Writer.settled(c: Writer, t: Type) -> Type {
+    match t {
+        .Number(slot) => .Number(if c.n.is_float(slot) { 1 } else { 0 }),
+        .Option(of) => .Option(c.settled(of)),
+        .List(of) => .List(c.settled(of)),
+        .Tuple(items) => .Tuple([c.settled(x) for x in items]),
+        .Result { value, error } => .Result { value: c.settled(value), error: c.settled(error) },
+        .Action { value, errors } => .Action { value: c.settled(value), errors: errors.clone() },
+        _ => t.clone(),
+    }
+}
+
+priv fn Writer.decl(c: Writer, d: TypeDecl) -> TypeDecl {
+    TypeDecl { cases: [Case { name: x.name.clone(), fields: [Member { name: m.name.clone(), ty: c.settled(m.ty) } for m in x.fields] } for x in d.cases], ..d.clone() }
+}
+
+priv fn Writer.type_text(c: Writer, d: TypeDecl) -> str {
+    let derive = if c.w.copies(c.p, .Named(d.name.clone())) { "@derive(Copy, Eq)" } else { "@derive(Eq)" }
+    if !d.union { return "$derive\npub struct ${d.name} ${c.fields_text(d.cases[0].fields, 0)}\n" }
+    let out = "$derive\npub enum ${d.name} {\n"
+    for x in d.cases { out.push("    ${x.name}${if x.fields.len() == 0 { "" } else { " ${c.fields_text(x.fields, 1)}" }}\n") }
+    out.push("}\n")
+    out
+}
+
+priv fn Writer.fields_text(c: Writer, fields: Vec<Member>, depth: u64) -> str {
+    if fields.len() == 0 { return "{}" }
+    let parts = ["${snake(m.name)}: ${c.ty(m.ty)}" for m in fields]
+    let flat = "{ ${std.text.join(parts, ", ")} }"
+    if flat.len() + depth * 4 < 80 { return flat }
+    let out = "{\n"
+    for x in parts { out.push("${indent(depth + 1)}$x\n") }
+    out.push("${indent(depth)}}")
+    out
+}
+
+priv fn Writer.service_text(c: Writer, s: Service) -> str {
+    let out = "pub service ${s.name} {\n"
+    for o in s.operations {
+        let params = ["${snake(m.name)}: ${c.ty(m.ty)}" for m in o.params]
+        out.push("    fn ${snake(o.name)}(${std.text.join(params, ", ")})${c.result_text(o.result)}${row("fails", o.fails)}\n")
+    }
+    out.push("}\n")
+    out
+}
+
+priv fn Writer.result_text(c: Writer, t: Type) -> str { if t is .Unit || t is .Never { "" } else { " -> ${c.ty(t)}" } }
+
+// ---------------------------------------------------------------- functions
+
+/// The step a body consists of.
+priv fn only(e: Expr) -> Expr {
+    if e.kind is .Block(steps) && (steps.len() == 1 || steps.len() == 2 && steps[1].kind is .Unit) { only(steps[0]) } else { e.clone() }
+}
+
+/// `forks`: a layer uses threads itself.
+priv fn Writer.function_text(c: Writer, f: Function, within: str, depth: u64, main: bool, forks: bool, needs: Vec<str>, next: u64, mut out: Converted) -> str {
+    let work = c.work(f, within, next)
+    let goal = Goal { want: f.result.clone(), tail: true }
+    let grants = needs.clone()
+    // a program that forks brings its own thread pool
+    let steps = if main && needs.contains(TASKS) {
+        grants = [n.clone() for n in needs if n != TASKS]
+        match only(f.body).kind {
+            .Provide { layers, body } if !forks => one(.Under { head: word("provide { std.tasks.PoolTasks, ${std.text.join(layers, ", ")} }"), steps: c.steps(mut work, body, goal) }),
+            _ => one(.Under { head: word("provide { std.tasks.PoolTasks }"), steps: c.steps(mut work, f.body, goal) }),
+        }
+    } else { c.steps(mut work, f.body, goal) }
+    for r in work.refused { out.refused.push(r.clone()) }
+    if work.exact { out.exact = true }
+    let page = Page { names: Names.of(work.wanted, [x.id for x in f.params], steps) }
+    let params = ["${if changes(f, x.id) { "mut " } else { "" }}${page.names.get(x.id)}: ${c.ty(x.ty)}" for x in f.params]
+    let name = if depth > 0 { snake(f.name) } else { c.names.lookup(f.name) ?? "" }
+    if f.constant && is_literal(f.body) { return "const $name: ${c.ty(f.result)} = ${page.lines(steps, 0)}" }
+    let head = "${indent(depth)}${if main { "pub " } else { "" }}fn $name(${std.text.join(params, ", ")})${c.result_text(f.result)}${row("needs", grants)}${row("fails", f.fails)}"
+    if page.line(steps) is .Some(line) && head.len() + line.len() < 100 { return "$head $line\n" }
+    "$head {\n${page.lines(steps, depth + 1)}${indent(depth)}}\n"
+}
+
+/// What the code of a function uses of the world besides its services. It spreads to all callers.
+priv struct Extras { functions: Map<str, Set<str>>, layers: Map<str, Set<str>> }
+
+priv fn Extras.of(c: Writer) -> Extras {
+    let x = Extras { functions: Map.new(), layers: Map.new() }
+    let count: u64 = 0
+    loop {
+        for f in c.p.functions { x.functions.insert(f.name.clone(), x.used(f.body)) }
+        for l in c.p.layers {
+            let all: Set<str> = Set.new()
+            for f in l.operations { for n in x.used(f.body).items() { let _ = all.insert(n.clone()) } }
+            x.layers.insert(l.name.clone(), all)
+        }
+        let now = x.size()
+        if now == count { break }
+        count = now
+    }
+    x
+}
+
+priv fn Extras.size(x: Extras) -> u64 {
+    let n: u64 = 0
+    for s in x.functions.values_view() { n += s.len() }
+    for s in x.layers.values_view() { n += s.len() }
+    n
+}
+
+priv fn Extras.used(x: Extras, e: Expr) -> Set<str> {
+    let out: Set<str> = Set.new()
+    x.collect(e, mut out)
+    out
+}
+
+priv fn Extras.collect(x: Extras, e: Expr, mut out: Set<str>) {
+    match e.kind {
+        .Print(_) => { let _ = out.insert(STDIO.clone()) }
+        .Sleep(_) | .Together(_) | .EachTogether { .. } | .Race { .. } => { let _ = out.insert(TASKS.clone()) }
+        .Call { name, .. } => { for n in (x.functions.lookup(name) ?? Set.new()).items() { let _ = out.insert(n.clone()) } }
+        .Provide { layers, .. } => { for l in layers { for n in (x.layers.lookup(l) ?? Set.new()).items() { let _ = out.insert(n.clone()) } } }
+        _ => {}
+    }
+    each_child(e, { y => x.collect(y, mut out) })
+}
+
+priv fn Extras.of_layer(x: Extras, name: str) -> Vec<str> {
+    let out = (x.layers.lookup(name) ?? Set.new()).items()
+    out.sort()
+    out
+}
+
+priv fn Extras.of_function(x: Extras, f: Function) -> Vec<str> {
+    let all = x.functions.lookup(f.name) ?? Set.new()
+    for n in f.needs { let _ = all.insert(n.clone()) }
+    let out = all.items()
+    out.sort()
+    out
+}

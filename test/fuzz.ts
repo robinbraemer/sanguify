@@ -33,10 +33,13 @@ const fn = (i: number): string => {
     ? `const f${i} = (${PARAMS}): ${kind} => {\n  let acc = ${rnd(5)}\n  for (const v of xs) {\n    if (v % 3 === 0) continue\n    acc += v % 5${rnd(2) ? " / 2" : ""}\n    if (acc > ${20 + rnd(50)}) break\n  }\n  const r = ${e}\n  return ${kind === "number" ? "acc - r" : kind === "boolean" ? "acc > 5 !== r" : "`${acc} ${r}`"}\n}`
     : `const f${i} = (${PARAMS}): ${kind} => ${e}`
 }
+/** `x` and `y` are floats only if somebody passes one, and only then NaN and -0 get in. */
+const call = (i: number): string => `const call${i} = () => f${i}(1, 2, 3, 0.5, 1.5, true, false, "a", "b", [1, 2])`
 const out = path.join(import.meta.dir, "..", "out", "fuzz", `fuzz${seed}.ts`)
-await Bun.write(out, `export {}\n${Array.from({ length: count }, (_, i) => fn(i)).join("\n")}\n`)
+// TypeScript would complain about `13 === 0.5`
+await Bun.write(out, `// @ts-nocheck\nexport {}\n${Array.from({ length: count }, (_, i) => i % 2 ? fn(i) : `${fn(i)}\n${call(i)}`).join("\n")}\n`)
 const r = Bun.spawnSync(["bun", path.join(import.meta.dir, "compare.ts"), "--cases", "40", "--seed", String(seed), out])
-const lines = (r.stdout.toString() + r.stderr.toString()).trim().split("\n")
+const lines = (r.stdout.toString() + r.stderr.toString()).trim().split("\n").filter((l) => !/^same +call\d+:/.test(l))
 const same = lines.filter((l) => l.startsWith("same")).length
 console.log(`seed ${seed}: ${same} of ${count} functions same`)
 for (const l of lines) if (!l.startsWith("same")) console.log(`  ${l.slice(0, 420)}`)

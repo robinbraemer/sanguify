@@ -75,3 +75,19 @@ const recovered = (text: string, value: number) => checked(text, value).pipe(
 const sumAll = (xs: ReadonlyArray<number>) => Effect.forEach(xs, (x) => x < 0 ? Effect.fail(new Negative({ value: x })) : Effect.succeed(x + 1)).pipe(
   Effect.map((ys) => ys.reduce((a, b) => a + b, 0))
 )
+const withYear = (p: User, year: number): string => {
+  const more = { ...p, year }
+  return `${more.name} ${more.age} ${more.year}`
+}
+const twice = (p: boolean, q: boolean): boolean => p || q || (p && q)
+const lighter = (o: Option.Option<number>, n: number): boolean => Option.isNone(o) || n < o.value
+const isRound = (s: Shape): boolean => s._tag === "Circle"
+const widest = (s: Shape): number => s._tag === "Rect" && s.width > s.height ? s.width : 0
+const mailTo = (u: User, fallback: string): string => u.email !== undefined && u.email.length > 3 ? u.email : fallback
+const match = (type: string, self: number): string => { const fn = self + 1; return `${type} ${fn}` }
+const shadowed = (n: number): number => { let total = n; for (const n of [1, 2]) { total += n } return total + n }
+const clampOf = (): number => clamp(0.5, 0.5, 2.5)
+const longOperand = (xs: ReadonlyArray<number>, first: number): number => Math.abs(-(xs.reduce((sum, x) => sum + x % 10, first)))
+const signBeforeCall = (x: number): number => x - -Math.abs(0.5)
+const choiceFirst = (p: boolean, x: number): boolean => (p ? 2 : 12) > 15 - x / 8
+const choiceInside = (p: boolean, x: number): number => 1 - (p ? 2 : 12) * (x / 8)

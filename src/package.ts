@@ -2,13 +2,17 @@
 import * as fs from "node:fs"
 import * as path from "node:path"
 import ts from "typescript"
-import { Unsupported } from "./convert.ts"
-import { EffectConverter } from "./effects.ts"
+import { core } from "./core.ts"
+import { complete, Reader } from "./effect.ts"
+import type { Converted, Refusal } from "./model.ts"
 
 export const options: ts.CompilerOptions = {
   strict: true, noEmit: true, skipLibCheck: true, target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext,
   moduleResolution: ts.ModuleResolutionKind.Bundler, allowImportingTsExtensions: true
 }
+
+/** A package name from the name of a file or folder. */
+export const packageName = (s: string): string => s.replace(/[^A-Za-z0-9]/g, "_").replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase()
 
 /** Writes a Blood package. `exact` adds the number formatting that matches JavaScript. */
 export const writePackage = (out: string, name: string, text: string, exact: boolean): void => {
@@ -20,23 +24,37 @@ export const writePackage = (out: string, name: string, text: string, exact: boo
   else fs.rmSync(extra, { force: true })
 }
 
-export type Converted = { readonly text: string; readonly exact: boolean; readonly functions: number } | { readonly refused: ReadonlyArray<string> }
+export interface Result {
+  readonly converted: Converted
+  readonly refused: ReadonlyArray<Refusal>
+  /** The layer for each service, by its name in both languages. */
+  readonly layers: ReadonlyMap<string, string>
+  readonly reader: Reader
+  readonly source: ts.SourceFile
+}
 
-/** Converts a program, or says what stands in the way: type errors, an old Effect, or code without a counterpart. */
-export const convertFile = (file: string, name: string, native: boolean): Converted => {
-  if (!fs.existsSync(file)) return { refused: [`${file} does not exist`] }
-  const program = ts.createProgram([file], options), src = program.getSourceFile(file)!
+/** Problems of the file as a whole: type errors or an old Effect. */
+const unusable = (file: string, program: ts.Program, src: ts.SourceFile): ReadonlyArray<Refusal> => {
   const lib = program.getSourceFiles().map((s) => /^(.*\/node_modules\/effect)\//.exec(s.fileName)?.[1]).find(Boolean)
   const version = lib && (JSON.parse(fs.readFileSync(path.join(lib, "package.json"), "utf8")) as { version: string }).version
-  if (version && !version.startsWith("4.")) return { refused: [`Effect ${version} found, Effect 4 is needed`] }
-  const errors = ts.getPreEmitDiagnostics(program, src)
-  if (errors.length > 0) return { refused: errors.map((d) => `${path.basename(file)}:${d.start === undefined ? 0 : src.getLineAndCharacterOfPosition(d.start).line + 1}: ${ts.flattenDiagnosticMessageText(d.messageText, " ")}`) }
-  const c = new EffectConverter(program, [src], native)
-  try {
-    c.main(src)
-    return { text: c.render(name), exact: c.exact, functions: c.converted }
-  } catch (e) {
-    if (e instanceof Unsupported) return { refused: [`${e.at}: not supported: ${e.why}`] }
-    return { refused: [`${path.basename(file)}: transfuse failed on this file, please report it: ${e instanceof Error ? e.message : String(e)}`] }
+  const name = path.basename(file), refusal = (line: number, why: string): Refusal => ({ file: name, line, why, within: "" })
+  if (version && !version.startsWith("4.")) return [refusal(1, `Effect ${version} found, Effect 4 is needed`)]
+  return ts.getPreEmitDiagnostics(program, src).map((d) => refusal(d.start === undefined ? 1 : src.getLineAndCharacterOfPosition(d.start).line + 1, ts.flattenDiagnosticMessageText(d.messageText, " ")))
+}
+
+/** Converts a program, or with `all` every function in it. What has no counterpart is refused and left out. */
+export const convert = async (file: string, name: string, { native = false, all = false } = {}): Promise<Result> => {
+  const program = ts.createProgram([file], options), source = program.getSourceFile(file)!, reader = new Reader(program, [source])
+  const nothing: Converted = { text: "", exact: false, refused: [], types: [], functions: [], fields: [] }
+  const bad = unusable(file, program, source)
+  if (bad.length > 0) return { converted: nothing, refused: bad, layers: new Map(), reader, source }
+  const read = reader.read(source, name, native, all), refused = [...read.refused]
+  for (let p = read.program; ;) {
+    const converted = await core(p), more = converted.refused
+    if (more.length === 0) return { converted, refused, layers: read.layerOf, reader, source }
+    refused.push(...more)
+    // the rest may stand on its own
+    const gone = new Set(more.map((r) => r.within))
+    p = complete({ ...p, functions: p.functions.filter((f) => !gone.has(f.name)), layers: p.layers.filter((l) => !gone.has(l.name)) })
   }
 }

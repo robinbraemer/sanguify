@@ -8,8 +8,8 @@ $ transfuse examples/perf.ts
   3 functions converted to transfused/perf/main.blood
   518 checks against your TypeScript: all identical
 
-  before    967 ms   438 MB   needs Bun
-  after      25 ms    49 MB   one file, 218 KB
+  before    966 ms   437 MB   needs Bun
+  after      28 ms    49 MB   one file, 218 KB
 ```
 
 Don't ask your agent to rewrite everything. Give it a head start:
@@ -20,7 +20,7 @@ Move this project to Blood. Start with https://github.com/robinbraemer/transfuse
 
 Transfuse converts what it can and proves it. Your agent takes it from there.
 
-Or run it yourself, with [Bun](https://bun.sh) and Blood 0.0.19 installed:
+Or run it yourself, with [Bun](https://bun.sh) and Blood 0.0.19 installed. Most of transfuse is written in Blood itself, so the first run takes a second longer to build it:
 
 ```sh
 bunx github:robinbraemer/transfuse app.ts
@@ -78,7 +78,7 @@ Only the adapter knows your language. Everything else is shared, so a new langua
 
 ## What works today
 
-Transfuse is young. It converts programs that live in one file and use Effect 4. One refused place still stops the whole program.
+Transfuse is young. It converts programs that live in one file and use Effect 4. It lists everything it refuses at once, but one refused place still stops the whole program.
 
 | | Works | Refused for now |
 |---|---|---|

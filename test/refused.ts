@@ -1,7 +1,7 @@
 // bun test/refused.ts  Code without an exact counterpart has to be refused, with the right reason.
 import * as fs from "node:fs"
 import * as path from "node:path"
-import { convertFile } from "../src/package.ts"
+import { convert } from "../src/package.ts"
 
 const HEAD = `import { Console, Context, Data, Deferred, Effect, Fiber, Layer, Option, Ref, Schedule } from "effect"
 class Bad extends Data.TaggedError("Bad")<{ readonly n: number }> {}
@@ -96,18 +96,25 @@ const shared: Record<string, string> = {
 const dir = path.join(import.meta.dir, "..", "out", "refused")
 fs.mkdirSync(dir, { recursive: true })
 let bad = 0
-const expect = (name: string, reason: string, program: string): void => {
+const expect = async (name: string, reason: string, program: string): Promise<void> => {
   const file = path.join(dir, `${name.replace(/\W+/g, "_")}.ts`)
   fs.writeFileSync(file, program)
-  const r = convertFile(file, "refused", false)
-  const got = "refused" in r ? r.refused.join("; ") : "converted"
+  const { refused } = await convert(file, "refused")
+  const got = refused.length > 0 ? refused.map((r) => `${r.file}:${r.line}: ${r.why}`).join("; ") : "converted"
   if (!got.includes(reason) || !/\.ts:\d+/.test(got)) { bad++; console.log(`WRONG ${name}: ${got}`) }
 }
-for (const [name, [reason, body]] of Object.entries(cases)) expect(name, reason, `${HEAD}const stop = (n: number) => Effect.fail(new Bad({ n }))\nconst program = Effect.gen(function* () {\n  yield* ${body}\n})\nEffect.runPromise(program)\n`)
+const todo = Object.entries(cases).map(([name, [reason, body]]) => () => expect(name, reason, `${HEAD}const stop = (n: number) => Effect.fail(new Bad({ n }))\nconst program = Effect.gen(function* () {\n  yield* ${body}\n})\nEffect.runPromise(program)\n`))
 for (const [name, body] of Object.entries(shared)) {
   const f = body.includes("yield*") ? `Effect.gen(function* () { ${body} })` : `Effect.sync(() => g(n))\nconst g = (n: number): number => { ${body} }`
-  expect(`shared ${name}`, "change", `${HEAD}${SHARED}const f = (n: number) => ${f}\nEffect.runPromise(f(1).pipe(Effect.flatMap((x) => Console.log(\`\${x}\`))))\n`)
+  todo.push(() => expect(`shared ${name}`, "change", `${HEAD}${SHARED}const f = (n: number) => ${f}\nEffect.runPromise(f(1).pipe(Effect.flatMap((x) => Console.log(\`\${x}\`))))\n`))
 }
-const all = Object.keys(cases).length + Object.keys(shared).length
+// the first problem doesn't hide the others
+todo.push(() => expect("every problem", "destructuring", `${HEAD}const a = (n: number) => new Map([[n, 1]]).size
+const b = (n: number): number => a(n) + 1
+const c = (n: number) => { const { x } = { x: n }; return x }
+Effect.runPromise(Console.log(\`\${b(1)} \${c(2)}\`))
+`))
+for (const f of todo) await f()
+const all = todo.length
 console.log(`refusals: ${all - bad} of ${all} as expected`)
 process.exitCode = bad ? 1 : 0

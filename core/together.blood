@@ -1,0 +1,195 @@
+/// Effects run one after the other until one waits, and stop as soon as their result isn't needed.
+/// Blood uses threads and only cuts a wait short. This finds the places where that shows.
+namespace core
+
+/// What running a piece of code can do.
+@derive(Copy)
+priv struct Facts {
+    prints: bool = false
+    changes: bool = false
+    /// Runs code that isn't known here.
+    unknown: bool = false
+    waits: bool = false
+    /// Waits in every case, before it can end.
+    surely: bool = false
+    /// May end before the code after it.
+    ends: bool = false
+    /// Waits in a loop or a recursion that nothing limits.
+    endless: bool = false
+    recursive: bool = false
+}
+
+priv fn Facts.then(a: Facts, b: Facts) -> Facts {
+    Facts {
+        prints: a.prints || b.prints, changes: a.changes || b.changes, unknown: a.unknown || b.unknown, waits: a.waits || b.waits,
+        surely: a.surely || !a.ends && b.surely, ends: a.ends || b.ends, endless: a.endless || b.endless, recursive: a.recursive || b.recursive,
+    }
+}
+
+priv fn Facts.maybe(a: Facts) -> Facts { Facts { surely: false, ..a } }
+
+/// Exactly one of the two runs.
+priv fn Facts.either(a: Facts, b: Facts) -> Facts { Facts { surely: a.surely && b.surely, ..a.then(b) } }
+
+/// Why this place can't be converted, if it can't.
+pub fn unsafe_together(p: Program, w: World, e: Expr) -> Option<str> {
+    match e.kind {
+        .Race { first, second } => {
+            let a = branch(p, w, first)
+            let b = branch(p, w, second)
+            if a.then(b).shared() is .Some(why) { return .Some(why) }
+            if a.endless || b.endless { return .Some("race with an effect that waits in an endless loop") }
+            if !a.surely && !b.surely { return .Some("race between effects that can both finish without waiting") }
+            .None
+        }
+        .Together { parts } => {
+            let all = Facts {}
+            let failing: u64 = 0
+            for x in parts {
+                all = all.then(branch(p, w, x))
+                if errors(p, w, x).len() > 0 { failing += 1 }
+            }
+            all.group(failing)
+        }
+        .EachTogether { body, .. } => branch(p, w, body).group(if errors(p, w, body).len() > 0 { 2 } else { 0 }),
+        _ => .None,
+    }
+}
+
+priv fn Facts.shared(f: Facts) -> Option<str> {
+    if f.unknown { return .Some("effects at the same time, one of them passed in from outside") }
+    if f.prints { return .Some("effects at the same time that print") }
+    if f.changes { return .Some("effects at the same time that change something they share") }
+    .None
+}
+
+priv fn Facts.group(f: Facts, failing: u64) -> Option<str> {
+    if f.shared() is .Some(why) { return .Some(why) }
+    if failing > 0 && f.endless { return .Some("effects at the same time, where one can fail and one waits in an endless loop") }
+    if failing > 1 && f.waits { return .Some("effects at the same time that wait and can fail") }
+    .None
+}
+
+/// The errors a piece of code can end with.
+pub fn errors(p: Program, w: World, e: Expr) -> Set<str> {
+    let out: Set<str> = Set.new()
+    e.errors_in(p, w, mut out)
+    out
+}
+
+priv fn Expr.errors_in(e: Expr, p: Program, w: World, mut out: Set<str>) {
+    match e.kind {
+        .Attempt { body, handlers, rest } => {
+            let inner = errors(p, w, body)
+            for h in handlers { let _ = inner.remove(h.error) }
+            if rest is .Cover(v) { v.errors_in(p, w, mut out) } else { for x in inner.items_view() { let _ = out.insert(x.clone()) } }
+            for h in handlers { h.body.errors_in(p, w, mut out) }
+            return
+        }
+        .Call { name, .. } => { for x in w.function(p, name).fails { let _ = out.insert(x.clone()) } }
+        .Operation { service, name, .. } => { for x in w.operation(p, service, name).fails { let _ = out.insert(x.clone()) } }
+        .Run { id } => { if w.binds.lookup(id) is .Some(.Action { errors, .. }) { for x in errors { let _ = out.insert(x.clone()) } } }
+        .Fail { error } => { if error.ty is .Named(name) { let _ = out.insert(name.clone()) } }
+        _ => {}
+    }
+    each_child(e, { c => c.errors_in(p, w, mut out) })
+}
+
+/// One way through the functions that call each other.
+priv struct Path { own: Set<u64>, inside: Vec<str> }
+
+priv fn branch(p: Program, w: World, e: Expr) -> Facts {
+    let at = Path { own: Set.new(), inside: [] }
+    let f = facts(p, w, e, mut at)
+    Facts { endless: f.endless || f.recursive && f.waits, ..f }
+}
+
+priv fn called(p: Program, w: World, f: Function, key: str, mut at: Path) -> Facts {
+    if at.inside.contains(key) { return Facts { recursive: true } }
+    at.inside.push(key.clone())
+    for x in f.params { let _ = at.own.insert(x.id) }
+    let r = facts(p, w, f.body, mut at)
+    let _ = at.inside.pop() ?? ""
+    Facts { ends: f.fails.len() > 0, ..r }
+}
+
+priv fn facts(p: Program, w: World, e: Expr, mut at: Path) -> Facts {
+    for b in binds(e) { let _ = at.own.insert(b.id) }
+    match e.kind {
+        .Print { text } => Facts { prints: true, ..facts(p, w, text, mut at) },
+        .Sleep { milliseconds } => facts(p, w, milliseconds, mut at).then(Facts { waits: true, surely: true }),
+        .Run { .. } => Facts { prints: true, changes: true, unknown: true, waits: true, ends: true, endless: true },
+        .Call { name, args } => {
+            let r = in_order(p, w, e, mut at)
+            let to = w.function(p, name)
+            for i in 0..args.len() { if changes(to, to.params[i].id) && !at.owns(args[i]) { r.changes = true } }
+            r.then(called(p, w, to, name, mut at))
+        }
+        .Operation { service, name, .. } => {
+            let r = in_order(p, w, e, mut at)
+            let any: Option<Facts> = .None
+            for l in p.layers {
+                if l.service == service {
+                    for f in l.operations {
+                        if f.name == name {
+                            let x = called(p, w, f, "$service.$name", mut at)
+                            any = .Some(if any is .Some(y) { y.either(x) } else { x })
+                        }
+                    }
+                }
+            }
+            r.then(any ?? Facts { unknown: true })
+        }
+        .Fail { error } => Facts { ends: true, ..facts(p, w, error, mut at) },
+        .Return { value } => Facts { ends: true, ..facts(p, w, value, mut at) },
+        .If { cond, yes, no } => {
+            let c = facts(p, w, cond, mut at)
+            let a = facts(p, w, yes, mut at)
+            c.then(a.either(if no is .Some(x) { facts(p, w, x, mut at) } else { Facts {} }))
+        }
+        .Match { of, arms } => {
+            let c = facts(p, w, of, mut at)
+            let any: Option<Facts> = .None
+            for a in arms {
+                let x = facts(p, w, a.body, mut at)
+                any = .Some(if any is .Some(y) { y.either(x) } else { x })
+            }
+            c.then(any ?? Facts {})
+        }
+        .Default { of, other } => facts(p, w, of, mut at).then(facts(p, w, other, mut at).maybe()),
+        .Attempt { body, .. } => {
+            let first = facts(p, w, body, mut at)
+            Facts { surely: first.surely, ..in_order(p, w, e, mut at) }
+        }
+        .Binary { op, left, right } => {
+            let a = facts(p, w, left, mut at)
+            let b = facts(p, w, right, mut at)
+            if op is .And || op is .Or { a.then(b.maybe()) } else { a.then(b) }
+        }
+        .While { .. } => {
+            let r = in_order(p, w, e, mut at)
+            Facts { endless: r.endless || r.waits, surely: false, ..r }
+        }
+        .Each { of, body, .. } => facts(p, w, of, mut at).then(facts(p, w, body, mut at).maybe()),
+        .Map { of, body, .. } => facts(p, w, of, mut at).then(facts(p, w, body, mut at).maybe()),
+        .Count { body, .. } => facts(p, w, body, mut at).maybe(),
+        .EachTogether { of, body, .. } => facts(p, w, of, mut at).then(facts(p, w, body, mut at).maybe()),
+        .Set { place, .. } => {
+            let r = in_order(p, w, e, mut at)
+            Facts { changes: r.changes || !at.owns(place), ..r }
+        }
+        .Append { list, .. } => {
+            let r = in_order(p, w, e, mut at)
+            Facts { changes: r.changes || !at.owns(list), ..r }
+        }
+        _ => in_order(p, w, e, mut at),
+    }
+}
+
+priv fn Path.owns(at: Path, place: Expr) -> bool { root(place) is .Some(id) && at.own.contains(id) }
+
+priv fn in_order(p: Program, w: World, e: Expr, mut at: Path) -> Facts {
+    let r = Facts {}
+    each_child(e, { c => r = r.then(facts(p, w, c, mut at)) })
+    r
+}

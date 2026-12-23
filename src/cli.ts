@@ -3,8 +3,7 @@ import { Data, Effect } from "effect"
 import * as fs from "node:fs"
 import * as path from "node:path"
 import { compare, type Report } from "./compare.ts"
-import { snake } from "./convert.ts"
-import { convertFile, writePackage } from "./package.ts"
+import { convert, packageName, writePackage } from "./package.ts"
 
 const USAGE = `transfuse PROGRAM.ts [OUT_DIR]
 
@@ -40,15 +39,17 @@ const main = Effect.gen(function* () {
   if (!input || files.length > 2 || args.some((a) => a.startsWith("--") && !known.includes(a))) return yield* new Refused({ text: USAGE })
   const file = path.resolve(input), native = args.includes("--native")
   const out = given ?? path.join("transfused", path.basename(input, path.extname(input)))
-  const name = snake(path.basename(path.resolve(out)).replace(/[^A-Za-z0-9]/g, "_"))
+  const name = packageName(path.basename(path.resolve(out)))
 
-  const r = yield* Effect.sync(() => convertFile(file, name, native))
-  if ("refused" in r) return yield* new Refused({ text: r.refused.join("\n") })
-  yield* Effect.sync(() => writePackage(out, name, r.text, r.exact))
-  console.log(`\n  ${r.functions} ${r.functions === 1 ? "function" : "functions"} converted to ${path.join(out, "main.blood")}`)
+  if (!fs.existsSync(file)) return yield* new Refused({ text: `${input} does not exist` })
+  if (!Bun.which("blood")) return yield* new Refused({ text: "Install Blood first: https://github.com/anomalyco/blood" })
+  const { converted, refused } = yield* Effect.tryPromise({ try: () => convert(file, name, { native }), catch: (e) => new Refused({ text: `Please report this: ${e instanceof Error ? e.message : String(e)}` }) })
+  if (refused.length > 0) return yield* new Refused({ text: [...refused].sort((a, b) => a.line - b.line).map((r) => `${r.file}:${r.line}: ${r.why}`).join("\n") })
+  yield* Effect.sync(() => writePackage(out, name, converted.text, converted.exact))
+  const count = converted.functions.filter((f) => f.name !== "main").length
+  console.log(`\n  ${count} ${count === 1 ? "function" : "functions"} converted to ${path.join(out, "main.blood")}`)
   if (args.includes("--no-check")) return
 
-  if (!Bun.which("blood")) return yield* new Refused({ text: "\n  Install Blood to check and build it: https://github.com/anomalyco/blood" })
   const app = path.resolve(out, name)
   const [report, build] = yield* Effect.all([
     Effect.promise(() => compare(file, path.join(path.dirname(path.resolve(out)), ".check"), { native })),

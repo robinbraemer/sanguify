@@ -1,0 +1,9 @@
+namespace core
+
+/// Reads a program as JSON from standard input and writes what became of it to standard output.
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let input = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut input)? > 0 {}
+    let p = std.json.decode<Program>(input.to_str()?)?
+    std.sys.Stdio.write_out(std.json.encode(convert(p)))?
+}

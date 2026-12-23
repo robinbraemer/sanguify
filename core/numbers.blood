@@ -1,0 +1,259 @@
+/// Decides for every number whether it is an integer or a float.
+///
+/// A fraction spreads along with the values, never backwards: an integer turns into a float on its
+/// way into one. Inside a list or an option nothing can turn, so both sides share one decision.
+namespace core
+
+pub struct Numbers {
+    priv parent: Vec<u64>
+    priv float: Vec<bool>
+    /// A value goes from the first slot to the second.
+    priv moves: Vec<(u64, u64)>
+}
+
+/// Slot `next` is always an integer, the one after it always a float.
+pub fn Numbers.decide(p: Program, w: World) -> Numbers {
+    let n = Numbers { parent: [i for i in 0..p.next + 2], float: [i == p.next + 1 for i in 0..p.next + 2], moves: [] }
+    for f in p.functions { of_function(p, w, f, mut n) }
+    for l in p.layers {
+        for f in l.operations {
+            let o = w.operation(p, l.service, f.name)
+            for i in 0..f.params.len() { n.same(o.params[i].ty, f.params[i].ty) }
+            n.same(o.result, f.result)
+            of_function(p, w, f, mut n)
+        }
+    }
+    let again = true
+    while again {
+        again = false
+        for i in 0..n.moves.len() {
+            let (from, to) = n.moves[i]
+            if n.is_float(from) && !n.is_float(to) {
+                n.mark(to)
+                again = true
+            }
+        }
+    }
+    n
+}
+
+priv fn Numbers.root(n: Numbers, slot: u64) -> u64 {
+    let at = slot
+    while n.parent[at] != at { at = n.parent[at] }
+    at
+}
+
+pub fn Numbers.is_float(n: Numbers, slot: u64) -> bool { n.float[n.root(slot)] }
+
+priv fn Numbers.mark(mut n: Numbers, slot: u64) {
+    let r = n.root(slot)
+    n.float[r] = true
+}
+
+/// Is a value of this type a float?
+pub fn Numbers.float_type(n: Numbers, t: Type) -> bool { t is .Number(slot) && n.is_float(slot) }
+
+priv fn Numbers.mark_type(mut n: Numbers, t: Type) { if t is .Number(slot) { n.mark(slot) } }
+
+/// Both are one place.
+priv fn Numbers.same(mut n: Numbers, a: Type, b: Type) {
+    match (a, b) {
+        (.Number(x), .Number(y)) => {
+            let from = n.root(x)
+            let to = n.root(y)
+            if from != to {
+                n.parent[from] = to
+                if n.float[from] { n.float[to] = true }
+            }
+        }
+        (.Option(x), .Option(y)) => { n.same(x, y) }
+        (.List(x), .List(y)) => { n.same(x, y) }
+        (.Result { value: x, error: e }, .Result { value: y, error: g }) => {
+            n.same(x, y)
+            n.same(e, g)
+        }
+        (.Tuple(xs), .Tuple(ys)) => { for i in 0..std.num.min(xs.len(), ys.len()) { n.same(xs[i], ys[i]) } }
+        (.Action { value: x, .. }, .Action { value: y, .. }) => { n.same(x, y) }
+        _ => {}
+    }
+}
+
+/// A value goes from one place to another.
+priv fn Numbers.into(mut n: Numbers, from: Type, to: Type) {
+    if from is .Number(x) && to is .Number(y) { n.moves.push((x, y)) } else { n.same(from, to) }
+}
+
+priv fn of_function(p: Program, w: World, f: Function, mut n: Numbers) {
+    n.into(f.body.ty, f.result)
+    f.body.flow(p, w, f, mut n)
+}
+
+/// Literals in the source language are floats, but a whole one fits both.
+pub fn whole(text: str) -> bool {
+    let digits = if text.starts_with("-") { text[1..].clone() } else { text.clone() }
+    if digits.contains(".") || digits.contains("e") || digits.len() > 16 { return false }
+    (std.num.parse_i64(digits) ?? std.i64.MAX) <= 9007199254740991
+}
+
+priv fn inner(t: Type) -> Type {
+    match t {
+        .Option(of) => of.clone(),
+        .List(of) => of.clone(),
+        _ => .Unit,
+    }
+}
+
+/// The values an expression hands on, and where they go.
+priv fn Expr.flow(e: Expr, p: Program, w: World, f: Function, mut n: Numbers) {
+    each_child(e, { c => c.flow(p, w, f, mut n) })
+    match e.kind {
+        .Number { text } => { if !whole(text) { n.mark_type(e.ty) } }
+        .Var { id } => { n.same(e.ty, w.binds.lookup(id) ?? .Unit) }
+        .Run { id } => { if w.binds.lookup(id) is .Some(.Action { value, .. }) { n.same(value, e.ty) } }
+        .Field { of, name } => { if of.ty is .Named(t) { n.same(e.ty, member(w.fields(p, t, t), name)) } }
+        .Part { of, at } => { if of.ty is .Tuple(items) { n.same(e.ty, items[at]) } }
+        .Index { of, .. } => { n.same(e.ty, inner(of.ty)) }
+        .Call { name, args } => {
+            let to = w.function(p, name)
+            for i in 0..args.len() { n.into(args[i].ty, to.params[i].ty) }
+            n.same(e.ty, to.result)
+        }
+        .Operation { service, name, args } => {
+            let to = w.operation(p, service, name)
+            for i in 0..args.len() { n.into(args[i].ty, to.params[i].ty) }
+            n.same(e.ty, to.result)
+        }
+        .Negate { of } => { n.into(of.ty, e.ty) }
+        .Binary { op, left, right } => {
+            match op {
+                .Add | .Subtract | .Multiply | .Remainder => {
+                    n.into(left.ty, e.ty)
+                    n.into(right.ty, e.ty)
+                }
+                .Divide => { n.mark_type(e.ty) }
+                .Equal | .NotEqual => { if !(left.ty is .Number(_)) { n.same(left.ty, right.ty) } }
+                _ => {}
+            }
+        }
+        .Math { op, args } => {
+            match op {
+                .Floor | .Ceil | .Trunc | .Round => { n.rounds(args[0], e.ty) }
+                .Sqrt => { n.mark_type(e.ty) }
+                .Abs | .Max | .Min => { for a in args { n.into(a.ty, e.ty) } }
+                .IsInteger => {}
+            }
+        }
+        .Record { name, fields, base } => {
+            for g in fields { n.into(g.value.ty, member(w.fields(p, name, name), g.name)) }
+            if base is .Some(b) { n.same(b.ty, e.ty) }
+        }
+        .Case { name, fields } => {
+            if e.ty is .Named(union) { for g in fields { n.into(g.value.ty, member(w.fields(p, union, name), g.name)) } }
+        }
+        .List { items } => { for i in items { if i.spread { n.same(i.value.ty, e.ty) } else { n.into(i.value.ty, inner(e.ty)) } } }
+        .Tuple { items } => { if e.ty is .Tuple(to) { for i in 0..items.len() { n.into(items[i].ty, to[i]) } } }
+        .Some { value } => { n.into(value.ty, inner(e.ty)) }
+        .Ok { value } => { if e.ty is .Result { value: to, .. } { n.into(value.ty, to) } }
+        .Err { value } => { if e.ty is .Result { error: to, .. } { n.into(value.ty, to) } }
+        .If { yes, no, .. } => {
+            n.into(yes.ty, e.ty)
+            if no is .Some(x) { n.into(x.ty, e.ty) }
+        }
+        .Match { of, arms } => {
+            for a in arms {
+                if a.pattern.bound() is .Some(b) {
+                    match (a.pattern, of.ty) {
+                        (.Ok { .. }, .Result { value, .. }) => { n.same(b.ty, value) }
+                        (.Err { .. }, .Result { error, .. }) => { n.same(b.ty, error) }
+                        (.Some { .. }, _) => { n.same(b.ty, inner(of.ty)) }
+                        _ => {}
+                    }
+                }
+                n.into(a.body.ty, e.ty)
+            }
+        }
+        .Default { of, other } => {
+            n.same(inner(of.ty), e.ty)
+            n.into(other.ty, e.ty)
+        }
+        .Block { steps } => { if steps.len() > 0 { n.into(steps[steps.len() - 1].ty, e.ty) } }
+        .Let { bind, value } => { n.into(value.ty, bind.ty) }
+        .Set { place, op, value } => {
+            n.into(value.ty, place.ty)
+            if op is .Some(.Divide) { n.mark_type(place.ty) }
+        }
+        .Return { value } => { n.into(value.ty, f.result) }
+        .Count { bind, from, .. } => { n.into(from.ty, bind.ty) }
+        .Each { bind, of, .. } => { n.same(bind.ty, inner(of.ty)) }
+        .Append { list, value } => { n.into(value.ty, inner(list.ty)) }
+        .Map { of, bind, body } => {
+            n.same(bind.ty, inner(of.ty))
+            n.into(body.ty, inner(e.ty))
+        }
+        .Filter { of, bind, .. } => {
+            n.same(bind.ty, inner(of.ty))
+            n.same(of.ty, e.ty)
+        }
+        .Fold { of, start, total, bind, body } => {
+            n.same(bind.ty, inner(of.ty))
+            n.same(total.ty, e.ty)
+            n.into(start.ty, total.ty)
+            n.into(body.ty, total.ty)
+        }
+        .AnyOf { of, bind, .. } => { n.same(bind.ty, inner(of.ty)) }
+        .AllOf { of, bind, .. } => { n.same(bind.ty, inner(of.ty)) }
+        .Contains { of, value } => { n.into(value.ty, inner(of.ty)) }
+        .Attempt { body, handlers, rest } => {
+            n.into(body.ty, e.ty)
+            for h in handlers { n.into(h.body.ty, e.ty) }
+            if rest is .Cover(v) { n.into(v.ty, e.ty) }
+        }
+        .Retry { body, .. } => { n.into(body.ty, e.ty) }
+        .Finally { body, .. } => { n.into(body.ty, e.ty) }
+        .Provide { body, .. } => { n.into(body.ty, e.ty) }
+        .Together { parts } => {
+            for i in 0..parts.len() {
+                if e.ty is .Tuple(to) { n.into(parts[i].ty, to[i]) } else { n.into(parts[i].ty, inner(e.ty)) }
+            }
+        }
+        .EachTogether { of, bind, body, .. } => {
+            n.same(bind.ty, inner(of.ty))
+            n.into(body.ty, inner(e.ty))
+        }
+        .Race { first, second } => {
+            n.into(first.ty, e.ty)
+            n.into(second.ty, e.ty)
+        }
+        _ => {}
+    }
+}
+
+/// Rounding gives an integer only if its operand can be neither NaN nor infinite.
+priv fn Numbers.rounds(mut n: Numbers, e: Expr, to: Type) {
+    match e.kind {
+        .Number { .. } => {}
+        .Negate { of } => { n.rounds(of, to) }
+        .If { yes, no, .. } => {
+            n.rounds(yes, to)
+            if no is .Some(x) { n.rounds(x, to) }
+        }
+        .Binary { op, left, right } => {
+            match op {
+                .Add | .Subtract | .Multiply => {
+                    n.rounds(left, to)
+                    n.rounds(right, to)
+                }
+                .Divide | .Remainder => { if is_nonzero(right) { n.rounds(left, to) } else { n.mark_type(to) } }
+                _ => { n.into(e.ty, to) }
+            }
+        }
+        _ => { n.into(e.ty, to) }
+    }
+}
+
+priv fn is_nonzero(e: Expr) -> bool { e.kind is .Number(text) && (std.num.parse_f64(text) ?? 0.0) != 0.0 }
+
+pub fn member(fields: Vec<Member>, name: str) -> Type {
+    for m in fields { if m.name == name { return m.ty.clone() } }
+    .Unit
+}

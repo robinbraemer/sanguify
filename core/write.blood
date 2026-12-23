@@ -1,0 +1,1142 @@
+/// Writes the functions of a program the way a person would in Blood.
+///
+/// `steps` gives the lines of a piece of code, `val` an expression that is only looked at, `own` one
+/// the receiver keeps.
+namespace core
+
+/// What is known about the whole program.
+pub struct Writer {
+    pub p: Program
+    pub w: World
+    pub n: Numbers
+    pub s: Sharing
+    /// The Blood names of the functions.
+    pub names: Map<str, str>
+}
+
+/// The state while one function is written.
+pub struct Work {
+    pub uses: Uses
+    pub result: Type
+    /// How variables would like to be called.
+    pub wanted: Map<u64, str>
+    pub refused: Vec<Refusal>
+    pub exact: bool
+    priv next: u64
+    priv file: str
+    priv within: str
+    /// The fields of a caught error or a matched case, each a variable of its own.
+    priv parts: Map<u64, Vec<(str, u64)>>
+    /// What such a variable is as a whole, and what makes it again.
+    priv wholes: Map<u64, Out>
+    priv makes: Map<u64, str>
+    /// Variables that are written as something else.
+    priv same: Map<u64, Out>
+    /// Loop variables that only ever are a position.
+    priv counters: Set<u64>
+}
+
+pub fn Writer.work(c: Writer, f: Function, within: str, next: u64) -> Work {
+    let work = Work {
+        uses: Uses.of(c.p, c.w, f), result: f.result.clone(), wanted: Map.new(), refused: [], exact: false, next: next, file: f.file.clone(), within: within.clone(),
+        parts: Map.new(), wholes: Map.new(), makes: Map.new(), same: Map.new(), counters: Set.new(),
+    }
+    for x in f.params { work.wanted.insert(x.id, x.name.clone()) }
+    work.call_names(f.body)
+    work
+}
+
+priv fn Work.call_names(mut f: Work, e: Expr) {
+    for b in binds(e) { f.wanted.insert(b.id, b.name.clone()) }
+    each_child(e, { x => f.call_names(x) })
+}
+
+priv fn Work.fresh(mut f: Work, name: str) -> u64 {
+    let id = f.next
+    f.next += 1
+    f.wanted.insert(id, name.clone())
+    id
+}
+
+priv fn Work.no(mut f: Work, e: Expr, why: str) { f.refused.push(Refusal { file: f.file.clone(), line: e.line, why: why.clone(), within: f.within.clone() }) }
+
+/// Where the value of a piece of code goes. `Unit` means that nobody looks at it. With `tail` the
+/// function ends behind it.
+pub struct Goal { pub want: Type, pub tail: bool }
+
+priv fn nowhere() -> Goal { Goal { want: .Unit, tail: false } }
+
+// ---------------------------------------------------------------- types
+
+pub fn Writer.ty(c: Writer, t: Type) -> str {
+    match t {
+        .Unit | .Never => "()",
+        .Bool => "bool",
+        .Text => "str",
+        .Number(slot) => if c.n.is_float(slot) { "f64" } else { "i64" },
+        .Option(of) => "Option<${c.ty(of)}>",
+        .List(of) => "Vec<${c.ty(of)}>",
+        .Tuple(items) => "(${std.text.join([c.ty(x) for x in items], ", ")})",
+        .Result { value, error } => "Result<${c.ty(value)}, ${if error is .Never { "std.tasks.NoError" } else { c.ty(error) }}>",
+        .Named(name) => name.clone(),
+        .Action { value, errors } => if errors.len() > 0 { "() -> Result<${c.ty(value)}, ${errors[0]}>" } else { "() -> ${c.ty(value)}" },
+    }
+}
+
+priv fn Writer.int(c: Writer) -> Type { .Number(c.p.next) }
+
+priv fn Writer.float(c: Writer) -> Type { .Number(c.p.next + 1) }
+
+priv fn Writer.number_type(c: Writer, float: bool) -> Type { if float { c.float() } else { c.int() } }
+
+/// Is this expression a float once it is written?
+priv fn Writer.is_float(c: Writer, e: Expr) -> bool { c.n.float_type(e.ty) }
+
+// ---------------------------------------------------------------- types that have to be spelled out
+
+/// Does this expression get its type from what stands around it?
+priv fn Out.is_open(o: Out) -> bool {
+    match o {
+        .Number { suffix, .. } => suffix == "",
+        .Name(text) => text.starts_with("."),
+        .Call { name, .. } => name.starts_with("."),
+        .List(_) => true, // without a type it would be an array of fixed length
+        .Tuple(items) => items.any({ x => x.is_open() }),
+        .Each { item, .. } => item.is_open(),
+        .Before { of, .. } => of.is_open(),
+        .Binary { op, left, right } => (op == "+" || op == "-" || op == "*" || op == "/" || op == "%") && left.is_open() && right.is_open(),
+        .If { yes, no, .. } => ends_open(yes) || ends_open(no),
+        .Match { arms, .. } => arms.any({ a => ends_open(a.steps) }),
+        .Catch { body, arms } => ends_open(body) || arms.any({ a => ends_open(a.steps) }),
+        .Block(steps) => ends_open(steps),
+        .Under { steps, .. } => ends_open(steps),
+        .Beside { parts, .. } => parts.any({ x => x.is_open() }),
+        .Loop { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn ends_open(steps: Vec<Out>) -> bool { steps.len() > 0 && steps[steps.len() - 1].is_open() }
+
+/// The same with its type written into it, for places that don't tell: `Option<i64>.None`, `1i64`.
+priv fn Writer.closed(c: Writer, o: Out, want: Type) -> Out {
+    if !o.is_open() { return o.clone() }
+    match o {
+        .Number { text, .. } => .Number { text: text.clone(), suffix: c.ty(want) },
+        .Name(text) => .Name("${c.ty(want)}$text"),
+        .Call { name, args } => .Call { name: "${c.ty(want)}$name", args: args.clone() },
+        .List(items) if items.len() > 0 && want is .List(_) => {
+            let of = [x.clone() for x in items]
+            if want is .List(item) { of[0] = c.closed(items[0], item) }
+            .List(of)
+        }
+        .Before { word, of } => .Before { word: word.clone(), of: c.closed(of, want) },
+        .Binary { op, left, right } => .Binary { op: op.clone(), left: c.closed(left, want), right: right.clone() },
+        .If { cond, yes, no } => .If { cond: cond.clone(), yes: c.end_closed(yes, want), no: c.end_closed(no, want) },
+        .Match { of, arms } => .Match { of: of.clone(), arms: [Way { steps: c.end_closed(a.steps, want), ..a.clone() } for a in arms] },
+        .Block(steps) => .Block(c.end_closed(steps, want)),
+        _ => o.clone(),
+    }
+}
+
+priv fn Writer.end_closed(c: Writer, steps: Vec<Out>, want: Type) -> Vec<Out> {
+    let out = steps.clone()
+    let n = out.len()
+    if n > 0 { out[n - 1] = c.closed(steps[n - 1], want) }
+    out
+}
+
+/// The left side of an operator. A plain number takes its type from the right side, a choice between numbers doesn't.
+priv fn Writer.leading(c: Writer, a: Out, b: Out, want: Type) -> Out {
+    let plain = a is .Number { .. } || a is .Before { .. } || a is .Binary { .. }
+    if plain && !b.is_open() { a.clone() } else { c.closed(a, want) }
+}
+
+/// A value nothing around it gives a type, such as the receiver of a method.
+priv fn Writer.bare(c: Writer, mut f: Work, e: Expr, want: Type) -> Out { c.closed(c.val(mut f, e, want), want) }
+
+// ---------------------------------------------------------------- lines
+
+/// Lines as one expression.
+priv fn joined(steps: Vec<Out>) -> Out {
+    if steps.len() == 0 { return word("()") }
+    if steps.len() == 1 && !(steps[0] is .Let { .. }) { return steps[0].clone() }
+    .Block(steps.clone())
+}
+
+/// An expression as lines. A block goes without its braces, unless something happens at its end.
+priv fn opened(o: Out) -> Vec<Out> {
+    if o is .Block(steps) && !steps.any({ x => x is .Under { head, .. } && head is .Name(n) && n == "defer" }) { return steps.clone() }
+    one(o)
+}
+
+priv fn name(id: u64) -> Out { .Var(id) }
+
+pub fn Writer.steps(c: Writer, mut f: Work, e: Expr, goal: Goal) -> Vec<Out> {
+    let quiet = goal.want is .Unit
+    match e.kind {
+        .Unit => if quiet { [] } else { one(word("()")) },
+        .Block(steps) => {
+            let out: Vec<Out> = []
+            for i in 0..steps.len() {
+                for x in c.steps(mut f, steps[i], if i + 1 == steps.len() { goal } else { nowhere() }) { out.push(x.clone()) }
+            }
+            out
+        }
+        .Let { bind, value } => c.binding(mut f, bind, value),
+        .Set { place, op, value } => {
+            if c.s.refused.lookup(e.id) is .Some(why) { f.no(e, why) }
+            c.assign(mut f, place, op, value)
+        }
+        .Append { list, value } => {
+            if c.s.refused.lookup(e.id) is .Some(why) { f.no(e, why) }
+            one(.Method { of: c.val(mut f, list, list.ty), name: "push", args: one(c.own(mut f, value, element(list.ty))) })
+        }
+        .Return { value } => {
+            if goal.tail { return c.steps(mut f, value, Goal { want: f.result.clone(), tail: true }) }
+            if value.ty is .Never { return c.steps(mut f, value, nowhere()) }
+            if f.result is .Unit {
+                let out = c.steps(mut f, value, nowhere())
+                out.push(.Leave { word: "return", value: .None })
+                return out
+            }
+            let want = f.result.clone()
+            one(.Leave { word: "return", value: .Some(c.own(mut f, value, want)) })
+        }
+        .Break => one(.Leave { word: "break", value: .None }),
+        .Continue => one(.Leave { word: "continue", value: .None }),
+        .Fail { error } => one(.Leave { word: "fail", value: .Some(c.own(mut f, error, error.ty)) }),
+        .While { cond, body } => one(.While { cond: c.val(mut f, cond, .Bool), steps: c.steps(mut f, body, nowhere()) }),
+        .Count { .. } => c.count(mut f, e),
+        .Each { bind, of, body } => {
+            let out: Vec<Out> = []
+            let list = c.list(mut f, of, mut out, false)
+            out.push(.For { id: bind.id, of: list, steps: c.steps(mut f, body, nowhere()) })
+            out
+        }
+        .If { cond, yes, no } => {
+            let asked = c.val(mut f, cond, .Bool)
+            let on = c.steps(mut f, yes, goal)
+            let off: Vec<Out> = if no is .Some(x) { c.steps(mut f, x, goal) } else { [] }
+            if on.len() == 0 && quiet && off.len() > 0 { return one(.If { cond: .Before { word: "!", of: asked }, yes: off, no: [] }) }
+            one(.If { cond: asked, yes: on, no: off })
+        }
+        .Match { .. } => c.choice(mut f, e, goal),
+        .Attempt { .. } => c.attempt(mut f, e, goal),
+        .Retry { times, body } => {
+            let of = errors(c.p, c.w, body)
+            if of.len() == 0 { return c.steps(mut f, body, goal) }
+            let left = f.fresh("left")
+            let start = c.val(mut f, times, c.int())
+            let inner: Vec<Out> = if quiet { c.steps(mut f, body, goal) } else { [] }
+            inner.push(.Leave { word: "break", value: if quiet { .None } else { .Some(c.own(mut f, body, goal.want)) } })
+            let again: Out = .Call { name: "continue", args: one(.Binary { op: "-", left: name(left), right: digits("1") }) }
+            let names = of.items()
+            names.sort()
+            let arms: Vec<Way> = [Way { pattern: .Plain(std.text.join(["$n { .. }" for n in names], " | ")), guard: .Some(.Binary { op: ">", left: name(left), right: digits("0") }), steps: one(again) }]
+            arms.push(Way { pattern: .Any, guard: .None, steps: one(word("?")) })
+            one(.Loop { id: left, ty: "i64", start: start, steps: one(.Catch { body: inner, arms: arms }) })
+        }
+        .Finally { action, body } => {
+            let out = one(.Under { head: word("defer"), steps: c.steps(mut f, action, nowhere()) })
+            for x in c.steps(mut f, body, goal) { out.push(x.clone()) }
+            if goal.tail { out } else { one(.Block(out)) }
+        }
+        .Provide { layers, body } => one(.Under { head: word("provide { ${std.text.join(layers, ", ")} }"), steps: c.steps(mut f, body, goal) }),
+        .Print { text } => {
+            let out = opened(c.text(mut f, text, "\n"))
+            let last = out.pop() ?? word("")
+            out.push(ignored(.Call { name: "std.sys.Stdio.write_out", args: one(last) }))
+            out
+        }
+        .Sleep { milliseconds } => {
+            let wait: Out = .Call { name: "std.time.millis", args: one(c.val(mut f, milliseconds, c.int())) }
+            one(ignored(.Call { name: "std.tasks.sleep", args: one(wait) }))
+        }
+        .EachTogether { .. } => c.each_together(mut f, e, quiet),
+        _ => {
+            if !quiet { return opened(c.own(mut f, e, goal.want)) }
+            if e.ty is .Unit || e.ty is .Never { return opened(c.val(mut f, e, .Unit)) }
+            one(.Drop(c.val(mut f, e, e.ty)))
+        }
+    }
+}
+
+/// `of ?? ()`: a failure here changes nothing.
+priv fn ignored(of: Out) -> Out { .Catch { body: one(.Pass(of.clone())), arms: [Way { pattern: .Any, guard: .None, steps: one(word("()")) }] } }
+
+priv fn digits(text: str) -> Out { .Number { text: text.clone(), suffix: "" } }
+
+pub fn element(t: Type) -> Type {
+    match t {
+        .List(of) => of.clone(),
+        .Option(of) => of.clone(),
+        _ => .Unit,
+    }
+}
+
+priv fn Writer.binding(c: Writer, mut f: Work, bind: Param, value: Expr) -> Vec<Out> {
+    if value.ty is .Unit || value.ty is .Never { return c.steps(mut f, value, nowhere()) }
+    if f.uses.views.contains(bind.id) { return one(.Let { id: bind.id, ty: "", value: c.val(mut f, value, bind.ty) }) }
+    let v = c.own(mut f, value, bind.ty)
+    let out = opened(v)
+    let last = out.pop() ?? word("")
+    // a block that ends with a variable of its own only needs its name
+    if last is .Var(id) && out.any({ x => x is .Let { id: other, .. } && other == id }) {
+        f.wanted.insert(id, bind.name.clone())
+        f.same.insert(bind.id, name(id))
+        return out
+    }
+    out.push(.Let { id: bind.id, ty: if last.is_open() { c.ty(bind.ty) } else { "" }, value: last })
+    out
+}
+
+/// `place = value`, as short as Blood allows.
+priv fn Writer.assign(c: Writer, mut f: Work, place: Expr, op: Option<Op>, value: Expr) -> Vec<Out> {
+    if op is .Some(o) {
+        let to = c.val(mut f, place, place.ty)
+        if place.ty is .Text { return c.push_text(mut f, place, to, value) }
+        return one(.Set { place: to, op: "${sign(o)}=", value: c.val(mut f, value, place.ty) })
+    }
+    if value.kind is .Var(from) && place.kind is .Var(id) && from == id { return [] }
+    match value.kind {
+        .Block(steps) => {
+            if steps.len() > 0 && place.kind is .Var(_) {
+                let out: Vec<Out> = []
+                for i in 0..steps.len() {
+                    let more = if i + 1 == steps.len() { c.assign(mut f, place, .None, steps[i]) } else { c.steps(mut f, steps[i], nowhere()) }
+                    for x in more { out.push(x.clone()) }
+                }
+                return out
+            }
+        }
+        // a branch that keeps the value has nothing to do
+        .If { cond, yes, no } => {
+            if no is .Some(other) && place.kind is .Var(_) && (alike(place, yes) || alike(place, other)) {
+                let asked = c.val(mut f, cond, .Bool)
+                if alike(place, yes) { return one(.If { cond: .Before { word: "!", of: asked }, yes: c.assign(mut f, place, .None, other), no: [] }) }
+                return one(.If { cond: asked, yes: c.assign(mut f, place, .None, yes), no: [] })
+            }
+        }
+        .Binary { op: o, left, right } => {
+            if (o is .Add || o is .Subtract || o is .Multiply || o is .Divide || o is .Remainder) && alike(place, left) {
+                return one(.Set { place: c.val(mut f, place, place.ty), op: "${sign(o)}=", value: c.val(mut f, right, place.ty) })
+            }
+        }
+        .Join { parts } => {
+            if parts.len() > 1 && alike(place, parts[0]) {
+                let rest = Expr { id: value.id, line: value.line, ty: .Text, kind: .Join([parts[i].clone() for i in 1..parts.len()]) }
+                let to = c.val(mut f, place, .Text)
+                return c.push_text(mut f, place, to, rest)
+            }
+        }
+        _ => {}
+    }
+    let out = opened(c.own(mut f, value, place.ty))
+    let last = out.pop() ?? word("")
+    out.push(.Set { place: c.val(mut f, place, place.ty), op: "=", value: last })
+    out
+}
+
+/// `to` is longer afterwards. Its old text can't be read while that happens.
+priv fn Writer.push_text(c: Writer, mut f: Work, place: Expr, to: Out, more: Expr) -> Vec<Out> {
+    let out = opened(c.text(mut f, more, ""))
+    let last = out.pop() ?? word("")
+    if root(place) is .Some(id) && more.mentions(id) {
+        let part = f.fresh("more")
+        out.push(.Let { id: part, ty: "", value: if last is .Var(_) || last is .Field { .. } { .Method { of: last, name: "clone", args: [] } } else { last } })
+        last = name(part)
+    }
+    out.push(.Method { of: to.clone(), name: "push", args: one(last) })
+    out
+}
+
+priv fn Expr.mentions(e: Expr, id: u64) -> bool {
+    if e.kind is .Var(other) && other == id { return true }
+    any_child(e, { x => x.mentions(id) })
+}
+
+/// Do both name the same place?
+priv fn alike(a: Expr, b: Expr) -> bool {
+    match (a.kind, b.kind) {
+        (.Var(x), .Var(y)) => x == y,
+        (.Field { of: x, name: n }, .Field { of: y, name: m }) => n == m && alike(x, y),
+        _ => false,
+    }
+}
+
+priv fn sign(op: Op) -> str {
+    match op {
+        .Add => "+",
+        .Subtract => "-",
+        .Multiply => "*",
+        .Divide => "/",
+        .Remainder => "%",
+        .Less => "<",
+        .LessEqual => "<=",
+        .Greater => ">",
+        .GreaterEqual => ">=",
+        .Equal => "==",
+        .NotEqual => "!=",
+        .And => "&&",
+        .Or => "||",
+    }
+}
+
+// ---------------------------------------------------------------- loops
+
+/// A list to go through. `again` if it is read more than once, so it needs a name.
+priv fn Writer.list(c: Writer, mut f: Work, of: Expr, mut out: Vec<Out>, again: bool) -> Out {
+    let steps = opened(c.val(mut f, of, of.ty))
+    let last = steps.pop() ?? word("")
+    for x in steps { out.push(x.clone()) }
+    let empty = last is .List(items) && items.len() == 0
+    if is_place(of) || last is .Var(_) || !again && !empty { return c.closed(last, of.ty) }
+    let id = f.fresh("items")
+    out.push(.Let { id: id, ty: if last.is_open() { c.ty(of.ty) } else { "" }, value: last })
+    name(id)
+}
+
+priv fn Writer.count(c: Writer, mut f: Work, e: Expr) -> Vec<Out> {
+    if e.kind is .Count { bind, from, to, last, body } {
+        if c.n.float_type(bind.ty) || c.is_float(to) { f.no(e, "for loop over fractions") }
+        if natural(from) && natural(to) && body.only_position(bind.id) {
+            let _ = f.counters.insert(bind.id)
+            return one(.For { id: bind.id, of: .Range { from: c.size(mut f, from), to: c.size(mut f, to), last: last }, steps: c.steps(mut f, body, nowhere()) })
+        }
+        let start = c.val(mut f, from, c.int())
+        let end = c.val(mut f, to, c.int())
+        if end.is_open() { start = c.closed(start, c.int()) }
+        return one(.For { id: bind.id, of: .Range { from: start, to: end, last: last }, steps: c.steps(mut f, body, nowhere()) })
+    }
+    []
+}
+
+/// A length or a number that can't be negative.
+priv fn natural(e: Expr) -> bool { e.kind is .Length(_) || e.kind is .Number(text) && whole(text) && !text.starts_with("-") }
+
+/// Such a number the way positions are counted in Blood.
+priv fn Writer.size(c: Writer, mut f: Work, e: Expr) -> Out {
+    if e.kind is .Length(of) { return .Method { of: c.bare(mut f, of, of.ty), name: "len", args: [] } }
+    if e.kind is .Number(text) { return digits(text) }
+    word("0")
+}
+
+priv fn Expr.only_position(e: Expr, id: u64) -> bool {
+    if e.kind is .Var(other) && other == id { return false }
+    if e.kind is .Index { of, at } && at.kind is .Var(other) && other == id { return of.only_position(id) }
+    all_children(e, { x => x.only_position(id) })
+}
+
+priv fn Writer.position(c: Writer, mut f: Work, e: Expr) -> Out {
+    if e.kind is .Var(id) && f.counters.contains(id) { return name(id) }
+    if natural(e) { return c.size(mut f, e) }
+    if e.kind is .Binary { op, left, right } && op is .Subtract && left.kind is .Length(_) && natural(right) {
+        return .Binary { op: "-", left: c.size(mut f, left), right: c.size(mut f, right) }
+    }
+    .Method { of: c.bare(mut f, e, c.int()), name: "to_u64", args: [] }
+}
+
+/// `for x in of { out.push(..) }` with its list in front and behind.
+priv fn Writer.collect(c: Writer, mut f: Work, of: Expr, bind: u64, ty: Type, sized: bool, move body: Vec<Out>, id: u64) -> Out {
+    let out: Vec<Out> = []
+    let list = c.list(mut f, of, mut out, sized)
+    let start: Out = if sized { .Call { name: "Vec.with_capacity", args: one(.Method { of: list.clone(), name: "len", args: [] }) } } else { .List([]) }
+    out.push(.Let { id: id, ty: c.ty(ty), value: start })
+    out.push(.For { id: bind, of: list, steps: body })
+    out.push(name(id))
+    .Block(out)
+}
+
+/// One expression without lines of its own?
+priv fn Out.is_simple(o: Out) -> bool {
+    match o {
+        .Block(_) | .Let { .. } | .LetTuple { .. } | .LetElse { .. } | .Drop(_) | .Set { .. } | .For { .. } | .While { .. } | .Loop { .. } | .Leave { .. } | .Under { .. } | .Catch { .. } => return false,
+        _ => {}
+    }
+    let ok = true
+    each_part(o, { x => if ok && !x.is_simple() { ok = false } })
+    ok
+}
+
+/// Does nothing but give a value.
+priv fn Writer.is_quiet(c: Writer, e: Expr) -> bool {
+    match e.kind {
+        .Append { .. } | .Set { .. } | .Print(_) | .Fail(_) | .Run(_) | .Operation { .. } | .Sleep(_) => return false,
+        .Call { name: to, args } => {
+            let g = c.w.function(c.p, to)
+            if g.fails.len() + g.needs.len() > 0 { return false }
+            for i in 0..args.len() { if changes(g, g.params[i].id) { return false } }
+        }
+        _ => {}
+    }
+    all_children(e, { x => c.is_quiet(x) })
+}
+
+priv fn Writer.map(c: Writer, mut f: Work, e: Expr) -> Out {
+    if e.kind is .Map { of, bind, body } {
+        // both steps in one go look the same if neither does anything else
+        if of.kind is .Filter { of: inner, bind: x, body: asked } && c.is_quiet(asked) && c.is_quiet(body) {
+            f.same.insert(x.id, name(bind.id))
+            let item = c.own(mut f, body, element(e.ty))
+            let cond = c.val(mut f, asked, .Bool)
+            if item.is_simple() && cond.is_simple() { return .Each { item: item, id: bind.id, of: c.bare(mut f, inner, inner.ty), filter: .Some(cond) } }
+            let _ = f.same.remove(x.id)
+        }
+        let steps = c.steps(mut f, body, Goal { want: element(e.ty), tail: false })
+        if steps.len() == 1 && steps[0].is_simple() { return .Each { item: steps[0].clone(), id: bind.id, of: c.bare(mut f, of, of.ty), filter: .None } }
+        let last = steps.pop() ?? word("()")
+        let out = f.fresh("out")
+        steps.push(.Method { of: name(out), name: "push", args: one(last) })
+        return c.collect(mut f, of, bind.id, e.ty, true, move steps, out)
+    }
+    word("")
+}
+
+priv fn Writer.filter(c: Writer, mut f: Work, e: Expr) -> Out {
+    if e.kind is .Filter { of, bind, body } {
+        let kept = c.kept(mut f, e, element(e.ty), name(bind.id))
+        let steps = c.steps(mut f, body, Goal { want: .Bool, tail: false })
+        if steps.len() == 1 && steps[0].is_simple() { return .Each { item: kept, id: bind.id, of: c.bare(mut f, of, of.ty), filter: .Some(steps[0].clone()) } }
+        let last = steps.pop() ?? word("true")
+        let out = f.fresh("out")
+        steps.push(.If { cond: last, yes: one(.Method { of: name(out), name: "push", args: one(kept) }), no: [] })
+        return c.collect(mut f, of, bind.id, e.ty, false, move steps, out)
+    }
+    word("")
+}
+
+/// An element of a list that goes into another one as well.
+priv fn Writer.kept(c: Writer, mut f: Work, e: Expr, t: Type, o: Out) -> Out {
+    if !is_plain(t) && c.s.changes(c.p, c.w, t) { f.no(e, "second name for an element, which changes") }
+    if c.w.copies(c.p, t) { o.clone() } else { .Method { of: o.clone(), name: "clone", args: [] } }
+}
+
+priv fn Writer.fold(c: Writer, mut f: Work, e: Expr) -> Out {
+    if e.kind is .Fold { of, start, total, bind, body } {
+        let out: Vec<Out> = []
+        let first = c.own(mut f, start, total.ty)
+        out.push(.Let { id: total.id, ty: if first.is_open() { c.ty(total.ty) } else { "" }, value: first })
+        let list = c.list(mut f, of, mut out, false)
+        let place = Expr { id: f.next, line: body.line, ty: total.ty.clone(), kind: .Var(total.id) }
+        f.next += 1
+        out.push(.For { id: bind.id, of: list, steps: c.assign(mut f, place, .None, body) })
+        out.push(name(total.id))
+        return .Block(out)
+    }
+    word("")
+}
+
+priv fn Writer.spread(c: Writer, mut f: Work, e: Expr, items: Vec<Item>, want: Type) -> Out {
+    let of = element(want)
+    let id = f.fresh("out")
+    let out: Vec<Out> = []
+    for i in 0..items.len() {
+        let x = items[i]
+        if !x.spread {
+            if i == 0 { out.push(.Let { id: id, ty: c.ty(want), value: .List(one(c.own(mut f, x.value, of))) }) } else { out.push(.Method { of: name(id), name: "push", args: one(c.own(mut f, x.value, of)) }) }
+            continue
+        }
+        if i == 0 {
+            // the new list starts as a copy, which concerns only the elements
+            let list = c.val(mut f, x.value, want)
+            let taken = !is_place(x.value) || x.value.kind is .Var(_) && f.uses.last.contains(x.value.id)
+            if !taken { let _ = c.kept(mut f, e, of, list) }
+            let start: Out = if taken { list } else { .Method { of: list, name: "clone", args: [] } }
+            out.push(.Let { id: id, ty: if start.is_open() { c.ty(want) } else { "" }, value: start })
+            continue
+        }
+        let one_ = f.fresh("x")
+        let list = c.list(mut f, x.value, mut out, false)
+        out.push(.For { id: one_, of: list, steps: one(.Method { of: name(id), name: "push", args: one(c.kept(mut f, e, of, name(one_))) }) })
+    }
+    if out.len() == 1 && out[0] is .Let { value, .. } { return value.clone() }
+    out.push(name(id))
+    .Block(out)
+}
+
+// ---------------------------------------------------------------- choices
+
+priv fn literal(e: Expr) -> Option<bool> { if e.kind is .Bool(value) { .Some(value) } else { .None } }
+
+/// The pattern for a case, with a variable for every field.
+priv fn Writer.fields_of(c: Writer, mut f: Work, bind: Param, path: str, fields: Vec<Member>, whole: Option<Out>) -> Shape {
+    let own: Vec<(str, u64)> = []
+    let binds: Vec<(str, u64)> = []
+    for m in fields {
+        let id = f.fresh(m.name)
+        own.push((m.name.clone(), id))
+        binds.push((snake(m.name), id))
+    }
+    f.parts.insert(bind.id, own)
+    if whole is .Some(o) { f.wholes.insert(bind.id, o.clone()) } else { f.makes.insert(bind.id, path.clone()) }
+    .Fields { name: path.clone(), binds: binds, more: fields.len() == 0 }
+}
+
+priv fn Writer.shape(c: Writer, mut f: Work, of: Expr, on: Out, p: Pattern) -> Shape {
+    match p {
+        .Any => .Any,
+        .None => .Plain(".None"),
+        .Some { bind } => .One { name: ".Some", id: bind.id },
+        .Ok { bind } => .One { name: ".Ok", id: bind.id },
+        .Err { bind } => .One { name: ".Err", id: bind.id },
+        .Case { name: tag, bind } => {
+            let union = if of.ty is .Named(t) { t } else { "" }
+            let fields = c.w.members(c.p, union, tag)
+            if fields.len() == 0 {
+                f.wholes.insert(bind.id, word("$union.$tag"))
+                return .Plain(".$tag")
+            }
+            let whole: Option<Out> = if is_place(of) { .Some(on.clone()) } else { .None }
+            let s = c.fields_of(mut f, bind, ".$tag", fields, whole)
+            if whole.is_none() { f.makes.insert(bind.id, "$union.$tag") }
+            s
+        }
+    }
+}
+
+priv fn Writer.choice(c: Writer, mut f: Work, e: Expr, goal: Goal) -> Vec<Out> {
+    let quiet = goal.want is .Unit
+    if e.kind is .Match { of, arms } {
+        let on = c.bare(mut f, of, of.ty)
+        let two = arms.len() == 2 && !(arms[0].pattern is .Any)
+        if two && goal.want is .Bool && literal(arms[1].body) is .Some(no) {
+            // `x.is_some()`, `x is .Some(v) && ..`
+            if literal(arms[0].body) is .Some(yes) && yes != no {
+                let ask = match arms[0].pattern {
+                    .Some { .. } => if yes { "is_some" } else { "is_none" },
+                    .None => if yes { "is_none" } else { "is_some" },
+                    .Ok { .. } => if yes { "is_ok" } else { "is_err" },
+                    .Err { .. } => if yes { "is_err" } else { "is_ok" },
+                    _ => "",
+                }
+                if ask != "" { return one(.Method { of: on, name: ask, args: [] }) }
+                let asked: Out = .Is { of: on.clone(), pattern: c.shape(mut f, of, on, arms[0].pattern) }
+                return one(if yes { asked } else { .Before { word: "!", of: asked } })
+            }
+            if !no {
+                let asked: Out = .Is { of: on.clone(), pattern: c.shape(mut f, of, on, arms[0].pattern) }
+                let rest = c.val(mut f, arms[0].body, .Bool)
+                return one(.Binary { op: "&&", left: asked, right: rest })
+            }
+            // `x.is_none() || x is .Some(v) && ..`
+            if arms[0].pattern is .Some { .. } && is_place(of) {
+                let some: Out = .Is { of: on.clone(), pattern: c.shape(mut f, of, on, arms[0].pattern) }
+                let rest: Out = .Binary { op: "&&", left: some, right: c.val(mut f, arms[0].body, .Bool) }
+                return one(.Binary { op: "||", left: .Method { of: on, name: "is_none", args: [] }, right: rest })
+            }
+        }
+        if two && !quiet && arms[0].pattern is .Some { bind } && arms[0].body.kind is .Var(id) && id == bind.id && !leaves(arms[1].body) {
+            return one(c.fallback(mut f, of, arms[1].body, goal.want))
+        }
+        // leaving early if there is nothing keeps the rest where it is
+        if two && (goal.tail || quiet) && leaves(arms[1].body) && !leaves_only(arms[0].body) && (arms[0].pattern is .Some { .. } || arms[0].pattern is .Ok { .. } || arms[0].pattern is .Err { .. }) {
+            let other = c.steps(mut f, arms[1].body, Goal { want: goal.want.clone(), tail: false })
+            if goal.tail && !ends(other) {
+                let last = other.pop() ?? word("()")
+                other.push(.Leave { word: "return", value: if quiet { .None } else { .Some(last) } })
+            }
+            let out = one(.LetElse { pattern: c.shape(mut f, of, on, arms[0].pattern), of: on, other: other })
+            for x in c.steps(mut f, arms[0].body, goal) { out.push(x.clone()) }
+            return out
+        }
+        let ways: Vec<Way> = []
+        for a in arms { ways.push(Way { pattern: c.shape(mut f, of, on, a.pattern), guard: .None, steps: c.steps(mut f, a.body, goal) }) }
+        if two && (quiet || !joined(ways[0].steps).is_simple() || !joined(ways[1].steps).is_simple()) && (of.ty is .Option(_) || arms[1].pattern is .Any) {
+            // asking for the case with a value gives it a name
+            let first = if arms[0].pattern is .None && !(arms[1].pattern is .Any) { 1 } else { 0 }
+            let yes = ways[first].steps
+            let no = ways[1 - first].steps
+            if yes.len() == 0 && no.len() > 0 && of.ty is .Option(_) { return one(.If { cond: .Method { of: on, name: "is_none", args: [] }, yes: no.clone(), no: [] }) }
+            return one(.If { cond: .Is { of: on, pattern: ways[first].pattern.clone() }, yes: yes.clone(), no: no.clone() })
+        }
+        return one(.Match { of: on, arms: ways })
+    }
+    []
+}
+
+/// Does this code never reach what follows it?
+priv fn leaves(e: Expr) -> bool {
+    match e.kind {
+        .Return(_) | .Fail(_) | .Break | .Continue => true,
+        .Block(steps) => steps.len() > 0 && leaves(steps[steps.len() - 1]),
+        .If { yes, no, .. } => leaves(yes) && no is .Some(x) && leaves(x),
+        _ => e.ty is .Never,
+    }
+}
+
+/// Only leaves, so it is as good a first branch as the other.
+priv fn leaves_only(e: Expr) -> bool {
+    match e.kind {
+        .Block(steps) => steps.len() == 1 && leaves_only(steps[0]),
+        _ => leaves(e),
+    }
+}
+
+priv fn ends(steps: Vec<Out>) -> bool {
+    if steps.len() == 0 { return false }
+    match steps[steps.len() - 1] {
+        .Leave { word: w, .. } => w != "?",
+        .If { yes, no, .. } => ends(yes) && ends(no),
+        _ => false,
+    }
+}
+
+/// `of ?? other`
+priv fn Writer.fallback(c: Writer, mut f: Work, of: Expr, other: Expr, want: Type) -> Out {
+    let first = if c.w.copies(c.p, of.ty) { c.bare(mut f, of, of.ty) } else { c.closed(c.own(mut f, of, of.ty), of.ty) }
+    if c.n.float_type(element(of.ty)) != c.n.float_type(want) { first = .Method { of: first, name: "map", args: one(word("{ x => x.to_f64() }")) } }
+    .Binary { op: "??", left: first, right: c.own(mut f, other, want) }
+}
+
+priv fn Writer.attempt(c: Writer, mut f: Work, e: Expr, goal: Goal) -> Vec<Out> {
+    if e.kind is .Attempt { body, handlers, rest } {
+        // neighbours share one `catch` if the inner handlers can't fail themselves
+        if body.kind is .Attempt { body: inner, handlers: first, rest: .Pass } && !first.any({ h => errors(c.p, c.w, h.body).len() > 0 || handlers.any({ g => g.error == h.error }) }) {
+            let all = [h.clone() for h in first]
+            for h in handlers { all.push(h.clone()) }
+            return c.attempt(mut f, Expr { id: e.id, line: e.line, ty: e.ty.clone(), kind: .Attempt { body: inner.clone(), handlers: all, rest: rest.clone() } }, goal)
+        }
+        let possible = errors(c.p, c.w, body)
+        if possible.len() == 0 { return c.steps(mut f, body, goal) }
+        let steps = c.steps(mut f, body, goal)
+        let arms: Vec<Way> = []
+        for h in handlers {
+            if !possible.contains(h.error) { continue }
+            let _ = possible.remove(h.error)
+            let fields = c.w.members(c.p, h.error, h.error)
+            let pattern = c.fields_of(mut f, h.bind, h.error, fields, .None)
+            arms.push(Way { pattern: pattern, guard: .None, steps: c.steps(mut f, h.body, goal) })
+        }
+        if possible.len() > 0 {
+            let last = if rest is .Cover(value) { c.steps(mut f, value, goal) } else { one(word("?")) }
+            arms.push(Way { pattern: .Any, guard: .None, steps: last })
+        }
+        return one(.Catch { body: steps, arms: arms })
+    }
+    []
+}
+
+// ---------------------------------------------------------------- at the same time
+
+priv fn Writer.each_together(c: Writer, mut f: Work, e: Expr, quiet: bool) -> Vec<Out> {
+    if unsafe_together(c.p, c.w, e) is .Some(why) { f.no(e, why) }
+    if e.kind is .EachTogether { of, bind, body, limit } {
+        let of_errors = errors(c.p, c.w, body).items()
+        if of_errors.len() > 1 { f.no(e, "concurrent forEach with several error types") }
+        let out: Vec<Out> = []
+        let list = c.list(mut f, of, mut out, true)
+        let i = f.fresh("i")
+        // a task keeps what it borrows, so it names the element by its position
+        f.same.insert(bind.id, .Index { of: list.clone(), at: name(i) })
+        let item: Type = if quiet { .Unit } else { element(e.ty) }
+        let work = c.steps(mut f, body, Goal { want: item.clone(), tail: false })
+        let results = f.fresh("out")
+        let failed = f.fresh("failed")
+        let tasks = f.fresh("tasks")
+        let t = f.fresh("task")
+        let r = f.fresh("r")
+        let x = f.fresh("e")
+        let size: Out = .Method { of: list, name: "len", args: [] }
+        let kind = "std.tasks.Task<${c.ty(item)}, ${if of_errors.len() > 0 { of_errors[0].clone() } else { "std.tasks.NoError" }}>"
+        if !quiet { out.push(.Let { id: results, ty: "Vec<${c.ty(item)}>", value: .Call { name: "Vec.with_capacity", args: one(size.clone()) } }) }
+        if of_errors.len() > 0 { out.push(.Let { id: failed, ty: "Option<${of_errors[0]}>", value: word(".None") }) }
+        let head: Out = if limit is .Some(n) { .Call { name: "scope", args: one(.Binary { op: "=", left: word("max_concurrency"), right: c.position(mut f, n) }) } } else { word("scope") }
+        let inner = one(.Let { id: tasks, ty: "", value: .Call { name: "Vec.new_linear<$kind>", args: [] } })
+        inner.push(.For { id: i, of: .Range { from: digits("0"), to: size, last: false }, steps: one(.Method { of: name(tasks), name: "push_linear", args: one(.Under { head: word("fork"), steps: work }) }) })
+        let keep: Vec<Out> = if quiet { [] } else { one(.Method { of: name(results), name: "push", args: one(.Before { word: "move ", of: name(r) }) }) }
+        let bad: Vec<Out> = if of_errors.len() == 0 { [] } else {
+            one(.If { cond: .Method { of: name(failed), name: "is_none", args: [] }, yes: one(.Set { place: name(failed), op: "=", value: .Call { name: ".Some", args: one(.Before { word: "move ", of: name(x) }) } }), no: [] })
+        }
+        let arms: Vec<Way> = [Way { pattern: .One { name: ".Ok", id: r }, guard: .None, steps: keep }]
+        arms.push(Way { pattern: .One { name: ".Err", id: x }, guard: .None, steps: bad })
+        let join: Out = .Match { of: .Call { name: "std.tasks.Task.join", args: one(.Before { word: "move ", of: name(t) }) }, arms: arms }
+        inner.push(.Method { of: name(tasks), name: "drain_with", args: one(.Closure { takes: "move ", ids: [t], steps: one(join) }) })
+        out.push(.Under { head: head, steps: inner })
+        if of_errors.len() > 0 {
+            let first = f.fresh("e")
+            out.push(.If { cond: .Is { of: .Before { word: "move ", of: name(failed) }, pattern: .One { name: ".Some", id: first } }, yes: one(.Leave { word: "fail", value: .Some(name(first)) }), no: [] })
+        }
+        if !quiet { out.push(name(results)) }
+        return out
+    }
+    []
+}
+
+/// The branches of `all` and `race`.
+priv fn Writer.branches(c: Writer, mut f: Work, e: Expr, parts: Vec<Expr>, wants: Vec<Type>) -> Vec<Out> {
+    if unsafe_together(c.p, c.w, e) is .Some(why) { f.no(e, why) }
+    let out: Vec<Out> = []
+    for i in 0..parts.len() {
+        let steps = c.steps(mut f, parts[i], Goal { want: wants[i].clone(), tail: false })
+        out.push(if steps.len() == 1 && !(steps[0] is .Leave { .. }) && !(steps[0] is .Let { .. }) { steps[0].clone() } else { .Block(steps) })
+    }
+    out
+}
+
+// ---------------------------------------------------------------- values
+
+/// Has a value of this type no identity? Numbers, text and options of them.
+priv fn is_plain(t: Type) -> bool {
+    match t {
+        .Unit | .Never | .Bool | .Number(_) | .Text => true,
+        .Option(of) => is_plain(of),
+        _ => false,
+    }
+}
+
+/// The mention of the variable a place starts with.
+priv fn start_of(e: Expr) -> u64 {
+    match e.kind {
+        .Field { of, .. } => start_of(of),
+        .Part { of, .. } => start_of(of),
+        .Index { of, .. } => start_of(of),
+        _ => e.id,
+    }
+}
+
+priv fn place_name(f: Work, e: Expr) -> str { if root(e) is .Some(id) { f.wanted.lookup(id) ?? "this" } else { "this" } }
+
+/// A value the receiver keeps: moved if nobody needs it afterwards, otherwise copied.
+pub fn Writer.own(c: Writer, mut f: Work, e: Expr, want: Type) -> Out {
+    let o = c.val(mut f, e, want)
+    if !is_place(e) { return o }
+    let last = f.uses.last.contains(start_of(e))
+    if e.kind is .Var(_) && last { return o }
+    if !is_plain(e.ty) && (f.uses.changing.contains(start_of(e)) || c.s.changes(c.p, c.w, e.ty)) { f.no(e, "second name for ${place_name(f, e)}, which changes") }
+    if c.w.copies(c.p, e.ty) { return o }
+    // the fields of a caught error are variables of their own
+    if e.kind is .Field { of, .. } && of.kind is .Var(id) && last && f.makes.contains(id) { return o }
+    if o is .Record { .. } { return o }
+    .Method { of: o, name: "clone", args: [] }
+}
+
+priv fn Writer.variable(c: Writer, mut f: Work, e: Expr, id: u64) -> Out {
+    if f.same.lookup(id) is .Some(o) { return o }
+    if f.wholes.lookup(id) is .Some(o) { return o }
+    if f.makes.lookup(id) is .Some(path) {
+        let last = f.uses.last.contains(e.id)
+        let types = c.w.binds.lookup(id) ?? .Unit
+        let fields: Vec<(str, Out)> = []
+        for (field, x) in f.parts.lookup(id) ?? [] {
+            let copied = last || types is .Named(t) && c.w.copies(c.p, member(c.w.fields(c.p, t, after_dot(path)), field))
+            fields.push((snake(field), if copied { name(x) } else { .Method { of: name(x), name: "clone", args: [] } }))
+        }
+        return .Record { name: path, fields: fields, base: .None }
+    }
+    name(id)
+}
+
+/// A number written the way the receiver needs it.
+priv fn fit(o: Out, mine: bool, want: bool) -> Out { if mine == want { o.clone() } else { .Method { of: o.clone(), name: if want { "to_f64" } else { "to_i64" }, args: [] } } }
+
+pub fn Writer.val(c: Writer, mut f: Work, e: Expr, want: Type) -> Out {
+    let mine = c.is_float(e)
+    let float = if want is .Number(slot) { c.n.is_float(slot) } else { mine }
+    let number = c.number_type(float)
+    match e.kind {
+        .Unit => word("()"),
+        .Bool { value } => word(if value { "true" } else { "false" }),
+        .Number { text } => digits(if float && whole(text) { "$text.0" } else { text.clone() }),
+        .Text { value } => .Text([.Words(value.clone())]),
+        .Join { .. } => c.text(mut f, e, ""),
+        .Var { id } => fit(c.variable(mut f, e, id), mine, float),
+        .Field { of, name: field } => {
+            if of.kind is .Var(id) && f.parts.lookup(id) is .Some(parts) { for (n, x) in parts { if n == field { return fit(name(x), mine, float) } } }
+            fit(.Field { of: c.bare(mut f, of, of.ty), name: snake(field) }, mine, float)
+        }
+        .Part { of, at } => fit(.Field { of: c.bare(mut f, of, of.ty), name: "$at" }, mine, float),
+        .Index { of, at } => fit(.Index { of: c.bare(mut f, of, of.ty), at: c.position(mut f, at) }, mine, float),
+        .Call { name: to, args } => fit(c.call(mut f, e, to, args), mine, float),
+        .Run { id } => {
+            let fails = c.w.binds.lookup(id) is .Some(.Action { errors: xs, .. }) && xs.len() > 0
+            fit(if fails { .Pass(.Run(id)) } else { .Run(id) }, mine, float)
+        }
+        .Operation { service, name: what, args } => {
+            let to = c.w.operation(c.p, service, what)
+            let given: Vec<Out> = []
+            for i in 0..args.len() { given.push(c.val(mut f, args[i], to.params[i].ty)) }
+            let o: Out = .Call { name: "$service.${snake(what)}", args: given }
+            fit(if to.fails.len() > 0 { .Pass(o) } else { o }, mine, float)
+        }
+        .Not { of } => .Before { word: "!", of: c.val(mut f, of, .Bool) },
+        .Negate { of } => {
+            let x = c.val(mut f, of, c.number_type(mine || float))
+            let o: Out = if x is .Number { text, .. } { digits("-$text") } else { .Before { word: "-", of: x } }
+            fit(o, mine || float, float)
+        }
+        .Binary { op, left, right } => c.binary(mut f, e, op, left, right, float),
+        .Math { op, args } => c.math(mut f, op, args, mine, float),
+        .Record { name: of, fields, base } => {
+            let given: Vec<(str, Out)> = []
+            for g in fields { given.push((snake(g.name), c.own(mut f, g.value, member(c.w.fields(c.p, of, of), g.name)))) }
+            .Record { name: of.clone(), fields: given, base: if base is .Some(b) { .Some(c.own(mut f, b, b.ty)) } else { .None } }
+        }
+        .Case { name: tag, fields } => {
+            let union = if e.ty is .Named(t) { t } else { "" }
+            if fields.len() == 0 { return word("$union.$tag") }
+            let given: Vec<(str, Out)> = []
+            for g in fields { given.push((snake(g.name), c.own(mut f, g.value, member(c.w.fields(c.p, union, tag), g.name)))) }
+            .Record { name: "$union.$tag", fields: given, base: .None }
+        }
+        .List { items } => {
+            if items.any({ i => i.spread }) { return c.spread(mut f, e, items, want) }
+            let out: Vec<Out> = []
+            for i in items { out.push(c.own(mut f, i.value, element(want))) }
+            .List(out)
+        }
+        .Tuple { items } => {
+            let out: Vec<Out> = []
+            for i in 0..items.len() { out.push(c.own(mut f, items[i], if want is .Tuple(ts) { ts[i].clone() } else { items[i].ty.clone() })) }
+            .Tuple(out)
+        }
+        .None => word(".None"),
+        .Some { value } => .Call { name: ".Some", args: one(c.own(mut f, value, element(want))) },
+        .Ok { value } => .Call { name: ".Ok", args: one(c.own(mut f, value, if want is .Result { value: t, .. } { t.clone() } else { value.ty.clone() })) },
+        .Err { value } => .Call { name: ".Err", args: one(c.own(mut f, value, if want is .Result { error: t, .. } { t.clone() } else { value.ty.clone() })) },
+        .Default { of, other } => c.fallback(mut f, of, other, want),
+
+        .Map { .. } => c.map(mut f, e),
+        .Filter { .. } => c.filter(mut f, e),
+        .Fold { .. } => {
+            let o = c.fold(mut f, e)
+            if mine == float { return o }
+            fit(o, mine, float)
+        }
+        .AnyOf { of, bind, body } => .Method { of: c.bare(mut f, of, of.ty), name: "any", args: one(.Closure { takes: "", ids: [bind.id], steps: c.steps(mut f, body, Goal { want: .Bool, tail: false }) }) },
+        .AllOf { of, bind, body } => .Method { of: c.bare(mut f, of, of.ty), name: "all", args: one(.Closure { takes: "", ids: [bind.id], steps: c.steps(mut f, body, Goal { want: .Bool, tail: false }) }) },
+        .Contains { of, value } => .Method { of: c.bare(mut f, of, of.ty), name: "contains", args: one(c.val(mut f, value, element(of.ty))) },
+        .Length { .. } => .Method { of: c.size(mut f, e), name: if float { "to_f64" } else { "to_i64" }, args: [] },
+        .TextLength { of } => {
+            let units: Out = .Call { name: "std.utf16.utf8_to_utf16", args: one(c.val(mut f, of, .Text)) }
+            .Method { of: .Method { of: units, name: "len", args: [] }, name: if float { "to_f64" } else { "to_i64" }, args: [] }
+        }
+        .JoinText { of, separator } => .Call { name: "std.text.join", args: [c.val(mut f, of, of.ty), c.val(mut f, separator, .Text)] },
+        .TextOp { op, of, with } => {
+            if op is .Split && (with.kind is .Text(s) && s == "") { f.no(e, "split into single characters") }
+            let what = match op {
+                .Contains => "contains",
+                .StartsWith => "starts_with",
+                .EndsWith => "ends_with",
+                .Split => "split",
+            }
+            .Method { of: c.val(mut f, of, .Text), name: what, args: one(c.val(mut f, with, .Text)) }
+        }
+
+        .Together { parts } => {
+            if want is .Tuple(ts) { return .Beside { word: "all", parts: c.branches(mut f, e, parts, ts) } }
+            let ids = [f.fresh("r$i") for i in 0..parts.len()]
+            let all: Out = .Beside { word: "all", parts: c.branches(mut f, e, parts, [element(want) for _ in parts]) }
+            .Block([.LetTuple { ids: ids.clone(), value: all }, .List([name(id) for id in ids])])
+        }
+        .Race { first, second } => .Beside { word: "race", parts: c.branches(mut f, e, [first.clone(), second.clone()], [want.clone(), want.clone()]) },
+        _ => joined(c.steps(mut f, e, Goal { want: want.clone(), tail: false })),
+    }
+}
+
+priv fn Writer.call(c: Writer, mut f: Work, e: Expr, to: str, args: Vec<Expr>) -> Out {
+    let g = c.w.function(c.p, to)
+    let path = c.names.lookup(to) ?? snake(to)
+    if g.constant { return word(path) }
+    let before: Vec<Out> = []
+    let given: Vec<Out> = []
+    for i in 0..args.len() {
+        let a = args[i]
+        let p = g.params[i]
+        if p.ty is .Action { value, errors: es } {
+            given.push(c.action(mut f, a, value, es))
+            continue
+        }
+        let o = c.val(mut f, a, p.ty)
+        let writes = changes(g, p.id)
+        if is_place(a) && !is_plain(a.ty) {
+            // the function may keep what it gets
+            if f.uses.changing.contains(start_of(a)) && (may_hold(c.p, c.w, a.ty, e.ty) || others_keep(c, g, i, a.ty)) { f.no(a, "second name for ${place_name(f, a)}, which changes") }
+            for j in 0..args.len() {
+                if j != i && writes && root(args[j]) is .Some(r) && root(a) is .Some(own) && r == own && !is_plain(args[j].ty) { f.no(a, "change of ${place_name(f, a)}, which is passed twice") }
+            }
+        }
+        if !writes {
+            given.push(o)
+            continue
+        }
+        if !is_place(a) {
+            let id = f.fresh(p.name)
+            before.push(.Let { id: id, ty: if o.is_open() { c.ty(p.ty) } else { "" }, value: o })
+            o = name(id)
+        }
+        given.push(.Before { word: "mut ", of: o })
+    }
+    let o: Out = .Call { name: path, args: given }
+    if g.fails.len() > 0 { o = .Pass(o) }
+    if before.len() == 0 { return o }
+    before.push(o)
+    .Block(before)
+}
+
+/// Can another argument take in the object of this one?
+priv fn others_keep(c: Writer, g: Function, i: u64, t: Type) -> bool {
+    for j in 0..g.params.len() { if j != i && changes(g, g.params[j].id) && may_hold(c.p, c.w, t, g.params[j].ty) { return true } }
+    false
+}
+
+/// Work handed to a function. Closures can't name an error, so one that can fail gives a `Result`.
+priv fn Writer.action(c: Writer, mut f: Work, e: Expr, value: Type, may: Vec<str>) -> Out {
+    let steps = c.steps(mut f, e, Goal { want: value.clone(), tail: false })
+    if may.len() == 0 { return .Closure { takes: "", ids: [], steps: steps } }
+    let last = if value is .Unit { word("()") } else { steps.pop() ?? word("()") }
+    steps.push(.Call { name: ".Ok", args: one(last) })
+    if errors(c.p, c.w, e).len() == 0 { return .Closure { takes: "", ids: [], steps: steps } }
+    let fields: Vec<(str, u64)> = []
+    for m in c.w.members(c.p, may[0], may[0]) { fields.push((snake(m.name), f.fresh(m.name))) }
+    let again: Out = .Record { name: may[0].clone(), fields: [(n.clone(), name(id)) for (n, id) in fields], base: .None }
+    let arm = Way { pattern: .Fields { name: may[0].clone(), binds: fields.clone(), more: fields.len() == 0 }, guard: .None, steps: one(.Call { name: ".Err", args: one(again) }) }
+    .Closure { takes: "", ids: [], steps: one(.Catch { body: steps, arms: [arm] }) }
+}
+
+priv fn is_order(op: Op) -> bool { op is .Less || op is .LessEqual || op is .Greater || op is .GreaterEqual || op is .Equal || op is .NotEqual }
+
+priv fn Writer.binary(c: Writer, mut f: Work, e: Expr, op: Op, left: Expr, right: Expr, float: bool) -> Out {
+    let sign = sign(op)
+    if op is .And || op is .Or { return .Binary { op: sign, left: c.val(mut f, left, .Bool), right: c.val(mut f, right, .Bool) } }
+    if is_order(op) {
+        if !(left.ty is .Number(_)) {
+            let a = c.val(mut f, left, left.ty)
+            let b = c.val(mut f, right, left.ty)
+            return .Binary { op: sign, left: c.leading(a, b, left.ty), right: b }
+        }
+        if natural(left) && natural(right) && (left.kind is .Length(_) || right.kind is .Length(_)) { return .Binary { op: sign, left: c.size(mut f, left), right: c.size(mut f, right) } }
+        let t = c.number_type(c.is_float(left) || c.is_float(right))
+        let a = c.val(mut f, left, t)
+        let b = c.val(mut f, right, t)
+        return .Binary { op: sign, left: c.leading(a, b, t), right: b }
+    }
+    // convert the operands, not the result: integers have no -0, and a float may show it
+    let of = c.is_float(e) || float || op is .Divide
+    let t = c.number_type(of)
+    fit(.Binary { op: sign, left: c.val(mut f, left, t), right: c.val(mut f, right, t) }, of, float)
+}
+
+priv fn Writer.math(c: Writer, mut f: Work, op: MathOp, args: Vec<Expr>, mine: bool, float: bool) -> Out {
+    let first = args[0]
+    let whole_already = !c.is_float(first) && !(first.kind is .Number(t) && !whole(t))
+    let t = c.float()
+    match op {
+        .Floor | .Ceil | .Trunc => {
+            if whole_already { return c.val(mut f, first, c.number_type(float)) }
+            let what = match op {
+                .Floor => "floor",
+                .Ceil => "ceil",
+                _ => "trunc",
+            }
+            fit(.Method { of: c.bare(mut f, first, t), name: what, args: [] }, true, float)
+        }
+        // halves go up; adding 0.5 first would round 0.49999999999999994 to 1
+        .Round => {
+            if whole_already { return c.val(mut f, first, c.number_type(float)) }
+            let x = f.fresh("exact")
+            let low = f.fresh("low")
+            let v = c.val(mut f, first, t)
+            let up: Out = .Binary { op: ">=", left: .Binary { op: "-", left: name(x), right: name(low) }, right: digits("0.5") }
+            let r: Out = .If { cond: up, yes: one(.Method { of: name(x), name: "ceil", args: [] }), no: one(name(low)) }
+            .Block([.Let { id: x, ty: if v.is_open() { "f64" } else { "" }, value: v }, .Let { id: low, ty: "", value: .Method { of: name(x), name: "floor", args: [] } }, fit(r, true, float)])
+        }
+        .Sqrt => fit(.Method { of: c.bare(mut f, first, t), name: "sqrt", args: [] }, true, float),
+        .Abs => {
+            let of = c.number_type(mine || float)
+            fit(.Method { of: c.bare(mut f, first, of), name: "abs", args: [] }, mine || float, float)
+        }
+        // for floats: NaN wins and -0 is below 0
+        .Max | .Min => {
+            let of = mine || float
+            let path = match op {
+                .Max => if of { "std.f64.maximum" } else { "std.num.max" },
+                _ => if of { "std.f64.minimum" } else { "std.num.min" },
+            }
+            // only the functions for floats say what they take
+            let o = if of && args.len() > 1 { c.val(mut f, first, c.number_type(of)) } else { c.bare(mut f, first, c.number_type(of)) }
+            for i in 1..args.len() { o = .Call { name: path.clone(), args: [o, c.val(mut f, args[i], c.number_type(of))] } }
+            fit(o, of, float)
+        }
+        .IsInteger => {
+            if whole_already { return word("true") }
+            let v = c.val(mut f, first, t)
+            let before: Vec<Out> = []
+            if !(v is .Var(_)) {
+                let x = f.fresh("number")
+                before.push(.Let { id: x, ty: if v.is_open() { "f64" } else { "" }, value: v })
+                v = name(x)
+            }
+            let same: Out = .Binary { op: "==", left: v.clone(), right: .Method { of: v.clone(), name: "floor", args: [] } }
+            before.push(.Binary { op: "&&", left: .Method { of: v, name: "is_finite", args: [] }, right: same })
+            joined(before)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- text
+
+/// Text from its parts, followed by `end`. A number reads the way JavaScript writes it.
+pub fn Writer.text(c: Writer, mut f: Work, e: Expr, end: str) -> Out {
+    let parts: Vec<Piece> = []
+    c.pieces(mut f, e, mut parts)
+    if end != "" { parts.push(.Words(end.clone())) }
+    let floats = c.p.native && parts.any({ p => p is .Hole(o) && o is .Call { name: n, .. } && n == NATIVE })
+    if !floats {
+        if parts.len() == 1 && parts[0] is .Hole(o) && e.ty is .Text && !(e.kind is .Join(_)) { return o.clone() }
+        return .Text(fused(parts))
+    }
+    // Blood prints 5.0 for a float inside text, its short form is appended
+    let id = f.fresh("text")
+    let out: Vec<Out> = []
+    let run: Vec<Piece> = []
+    for p in parts {
+        if p is .Hole(o) && o is .Call { name: n, args } && n == NATIVE {
+            put(mut out, id, run)
+            run = []
+            out.push(.Method { of: name(id), name: "push_f64_shortest_compact", args: args.clone() })
+        } else { run.push(p.clone()) }
+    }
+    if run.len() > 0 { put(mut out, id, run) }
+    out.push(name(id))
+    .Block(out)
+}
+
+const NATIVE: str = "native float"
+
+priv fn put(mut out: Vec<Out>, id: u64, run: Vec<Piece>) {
+    if out.len() == 0 { out.push(.Let { id: id, ty: "str", value: .Text(fused(run)) }) } else if run.len() > 0 { out.push(.Method { of: name(id), name: "push", args: one(.Text(fused(run))) }) }
+}
+
+/// Neighbouring words become one.
+priv fn fused(parts: Vec<Piece>) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let run = ""
+    for p in parts {
+        match p {
+            .Words(text) => { run.push(text) }
+            .Hole(_) => {
+                if run != "" { out.push(.Words(run.clone())) }
+                run = ""
+                out.push(p.clone())
+            }
+        }
+    }
+    if run != "" { out.push(.Words(run)) }
+    out
+}
+
+priv fn Writer.pieces(c: Writer, mut f: Work, e: Expr, mut out: Vec<Piece>) {
+    match e.kind {
+        .Text { value } => { out.push(.Words(value.clone())) }
+        .Join { parts } => { for x in parts { c.pieces(mut f, x, mut out) } }
+        .Number { text } if !text.contains("e") => { out.push(.Words(text.clone())) }
+        _ => {
+            let o = c.bare(mut f, e, e.ty)
+            if !(e.ty is .Number(_)) || !c.is_float(e) { out.push(.Hole(o)) } else if c.p.native { out.push(.Hole(.Call { name: NATIVE, args: one(o) })) } else {
+                f.exact = true
+                out.push(.Hole(.Call { name: "exact.number", args: one(o) }))
+            }
+        }
+    }
+}

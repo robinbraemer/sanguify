@@ -1,0 +1,101 @@
+/// Reads `Kind` from JSON. Every other type of the model derives this, but Blood 0.0.19 can't build it
+/// for an enum of this size. The fields come in the order of the model.
+namespace core
+
+impl std.Json for Kind {
+    fn from_json(bytes: [u8], mut at: u64) -> Kind fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Kind fails { std.json.Bad } {
+        // a variant without fields is only its name
+        if at < bytes.len && bytes[at] == '"' {
+            let name: str = std.Json.from_json(bytes, mut at)?
+            return match name {
+                "Unit" => .Unit,
+                "None" => .None,
+                "Break" => .Break,
+                "Continue" => .Continue,
+                _ => fail unknown(at, name),
+            }
+        }
+        expect(bytes, mut at, "{")?
+        let name: str = std.Json.from_json(bytes, mut at)?
+        expect(bytes, mut at, ":{")?
+        let kind: Kind = match name {
+            "Bool" => .Bool { value: field(bytes, mut at, "value")? },
+            "Number" => .Number { text: field(bytes, mut at, "text")? },
+            "Text" => .Text { value: field(bytes, mut at, "value")? },
+            "Join" => .Join { parts: field(bytes, mut at, "parts")? },
+            "Var" => .Var { id: field(bytes, mut at, "id")? },
+            "Field" => .Field { of: field(bytes, mut at, "of")?, name: field(bytes, mut at, "name")? },
+            "Part" => .Part { of: field(bytes, mut at, "of")?, at: field(bytes, mut at, "at")? },
+            "Index" => .Index { of: field(bytes, mut at, "of")?, at: field(bytes, mut at, "at")? },
+            "Call" => .Call { name: field(bytes, mut at, "name")?, args: field(bytes, mut at, "args")? },
+            "Run" => .Run { id: field(bytes, mut at, "id")? },
+            "Operation" => .Operation { service: field(bytes, mut at, "service")?, name: field(bytes, mut at, "name")?, args: field(bytes, mut at, "args")? },
+            "Not" => .Not { of: field(bytes, mut at, "of")? },
+            "Negate" => .Negate { of: field(bytes, mut at, "of")? },
+            "Binary" => .Binary { op: field(bytes, mut at, "op")?, left: field(bytes, mut at, "left")?, right: field(bytes, mut at, "right")? },
+            "Math" => .Math { op: field(bytes, mut at, "op")?, args: field(bytes, mut at, "args")? },
+            "Record" => .Record { name: field(bytes, mut at, "name")?, fields: field(bytes, mut at, "fields")?, base: field(bytes, mut at, "base")? },
+            "Case" => .Case { name: field(bytes, mut at, "name")?, fields: field(bytes, mut at, "fields")? },
+            "List" => .List { items: field(bytes, mut at, "items")? },
+            "Tuple" => .Tuple { items: field(bytes, mut at, "items")? },
+            "Some" => .Some { value: field(bytes, mut at, "value")? },
+            "Ok" => .Ok { value: field(bytes, mut at, "value")? },
+            "Err" => .Err { value: field(bytes, mut at, "value")? },
+            "If" => .If { cond: field(bytes, mut at, "cond")?, yes: field(bytes, mut at, "yes")?, no: field(bytes, mut at, "no")? },
+            "Match" => .Match { of: field(bytes, mut at, "of")?, arms: field(bytes, mut at, "arms")? },
+            "Default" => .Default { of: field(bytes, mut at, "of")?, other: field(bytes, mut at, "other")? },
+            "Block" => .Block { steps: field(bytes, mut at, "steps")? },
+            "Let" => .Let { bind: field(bytes, mut at, "bind")?, value: field(bytes, mut at, "value")? },
+            "Set" => .Set { place: field(bytes, mut at, "place")?, op: field(bytes, mut at, "op")?, value: field(bytes, mut at, "value")? },
+            "Return" => .Return { value: field(bytes, mut at, "value")? },
+            "While" => .While { cond: field(bytes, mut at, "cond")?, body: field(bytes, mut at, "body")? },
+            "Count" => .Count { bind: field(bytes, mut at, "bind")?, from: field(bytes, mut at, "from")?, to: field(bytes, mut at, "to")?, last: field(bytes, mut at, "last")?, body: field(bytes, mut at, "body")? },
+            "Each" => .Each { bind: field(bytes, mut at, "bind")?, of: field(bytes, mut at, "of")?, body: field(bytes, mut at, "body")? },
+            "Append" => .Append { list: field(bytes, mut at, "list")?, value: field(bytes, mut at, "value")? },
+            "Map" => .Map { of: field(bytes, mut at, "of")?, bind: field(bytes, mut at, "bind")?, body: field(bytes, mut at, "body")? },
+            "Filter" => .Filter { of: field(bytes, mut at, "of")?, bind: field(bytes, mut at, "bind")?, body: field(bytes, mut at, "body")? },
+            "Fold" => .Fold { of: field(bytes, mut at, "of")?, start: field(bytes, mut at, "start")?, total: field(bytes, mut at, "total")?, bind: field(bytes, mut at, "bind")?, body: field(bytes, mut at, "body")? },
+            "AnyOf" => .AnyOf { of: field(bytes, mut at, "of")?, bind: field(bytes, mut at, "bind")?, body: field(bytes, mut at, "body")? },
+            "AllOf" => .AllOf { of: field(bytes, mut at, "of")?, bind: field(bytes, mut at, "bind")?, body: field(bytes, mut at, "body")? },
+            "Contains" => .Contains { of: field(bytes, mut at, "of")?, value: field(bytes, mut at, "value")? },
+            "Length" => .Length { of: field(bytes, mut at, "of")? },
+            "TextLength" => .TextLength { of: field(bytes, mut at, "of")? },
+            "JoinText" => .JoinText { of: field(bytes, mut at, "of")?, separator: field(bytes, mut at, "separator")? },
+            "TextOp" => .TextOp { op: field(bytes, mut at, "op")?, of: field(bytes, mut at, "of")?, with: field(bytes, mut at, "with")? },
+            "Print" => .Print { text: field(bytes, mut at, "text")? },
+            "Fail" => .Fail { error: field(bytes, mut at, "error")? },
+            "Attempt" => .Attempt { body: field(bytes, mut at, "body")?, handlers: field(bytes, mut at, "handlers")?, rest: field(bytes, mut at, "rest")? },
+            "Retry" => .Retry { times: field(bytes, mut at, "times")?, body: field(bytes, mut at, "body")? },
+            "Finally" => .Finally { action: field(bytes, mut at, "action")?, body: field(bytes, mut at, "body")? },
+            "Provide" => .Provide { layers: field(bytes, mut at, "layers")?, body: field(bytes, mut at, "body")? },
+            "Sleep" => .Sleep { milliseconds: field(bytes, mut at, "milliseconds")? },
+            "Together" => .Together { parts: field(bytes, mut at, "parts")? },
+            "EachTogether" => .EachTogether { of: field(bytes, mut at, "of")?, bind: field(bytes, mut at, "bind")?, body: field(bytes, mut at, "body")?, limit: field(bytes, mut at, "limit")? },
+            "Race" => .Race { first: field(bytes, mut at, "first")?, second: field(bytes, mut at, "second")? },
+            _ => fail unknown(at, name),
+        }
+        expect(bytes, mut at, "}}")?
+        kind
+    }
+
+    fn absent() -> Kind fails { std.json.Bad } { fail unknown(0, "nothing") }
+
+    /// Programs are only read.
+    fn to_json(_x: Kind, mut out: [u8], mut at: u64) { std.json.put(mut out, mut at, "null") }
+}
+
+priv fn unknown(at: u64, name: str) -> std.json.Bad { std.json.Bad { at: at, field: .Some(name.clone()), expected: "an expression of the model", found: .Other } }
+
+priv fn expect(bytes: [u8], mut at: u64, what: str) fails { std.json.Bad } {
+    for i in 0..what.len() { if at + i >= bytes.len || bytes[at + i] != what.byte(i) { fail unknown(at, what) } }
+    at += what.len()
+}
+
+/// `"name":` and the value behind it.
+priv fn field<T: std.Json>(bytes: [u8], mut at: u64, name: str) -> T fails { std.json.Bad } {
+    if at < bytes.len && bytes[at] == ',' { at += 1 }
+    expect(bytes, mut at, "\"$name\":")?
+    std.Json.from_json(bytes, mut at)?
+}

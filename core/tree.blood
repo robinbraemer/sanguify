@@ -1,0 +1,319 @@
+/// Blood code as a person writes it, and how it goes on the page.
+///
+/// Blood's own parser has a tree too, but it describes what was read: `+=` and `1..=n` are gone
+/// there, and every node needs a position in a source text.
+namespace core
+
+pub enum Out {
+    /// A path, a word or a finished literal.
+    Name { text: str }
+    Var { id: u64 }
+    /// `suffix` is the type written behind it, if any.
+    Number { text: str, suffix: str }
+    Text { parts: Vec<Piece> }
+    Field { of: Out, name: str }
+    Index { of: Out, at: Out }
+    Call { name: str, args: Vec<Out> }
+    /// Calls the closure a parameter holds.
+    Run { id: u64 }
+    Method { of: Out, name: str, args: Vec<Out> }
+    /// `-x`, `!x`, `mut x`, `move x`
+    Before { word: str, of: Out }
+    Binary { op: str, left: Out, right: Out }
+    /// `of?`
+    Pass { of: Out }
+    Record { name: str, fields: Vec<(str, Out)>, base: Option<Out> }
+    List { items: Vec<Out> }
+    Tuple { items: Vec<Out> }
+    /// `[item for x in of if filter]`
+    Each { item: Out, id: u64, of: Out, filter: Option<Out> }
+    Closure { takes: str, ids: Vec<u64>, steps: Vec<Out> }
+    Range { from: Out, to: Out, last: bool }
+
+    Is { of: Out, pattern: Shape }
+    If { cond: Out, yes: Vec<Out>, no: Vec<Out> }
+    Match { of: Out, arms: Vec<Way> }
+    Catch { body: Vec<Out>, arms: Vec<Way> }
+    Block { steps: Vec<Out> }
+    /// `head { steps }`
+    Under { head: Out, steps: Vec<Out> }
+    /// `all { a, b }`
+    Beside { word: str, parts: Vec<Out> }
+
+    Let { id: u64, ty: str, value: Out }
+    LetTuple { ids: Vec<u64>, value: Out }
+    LetElse { pattern: Shape, of: Out, other: Vec<Out> }
+    Drop { of: Out }
+    Set { place: Out, op: str, value: Out }
+    For { id: u64, of: Out, steps: Vec<Out> }
+    While { cond: Out, steps: Vec<Out> }
+    Loop { id: u64, ty: str, start: Out, steps: Vec<Out> }
+    /// `fail x`, `return x`, `break x`, or only the word.
+    Leave { word: str, value: Option<Out> }
+}
+
+pub enum Piece { Words { text: str }, Hole { of: Out } }
+
+pub struct Way { pub pattern: Shape, pub guard: Option<Out>, pub steps: Vec<Out> }
+
+pub enum Shape {
+    Any
+    /// `.Some(x)`
+    One { name: str, id: u64 }
+    /// `Name { a, b, .. }`, with braces even if it has no fields.
+    Fields { name: str, binds: Vec<(str, u64)>, more: bool }
+    Plain { name: str }
+}
+
+pub fn word(text: str) -> Out { .Name(text.clone()) }
+
+pub fn one(o: Out) -> Vec<Out> {
+    let v: Vec<Out> = []
+    v.push(o.clone())
+    v
+}
+
+// ---------------------------------------------------------------- names
+
+const RESERVED: str = " test type match in is fn move mut view loop fail fails needs provide layer service struct enum const let pub priv scope fork all race try catch defer errdefer as from where impl trait linear str bool break continue return if else for while region recur assert bundle requires ensures use mod self quote true false std exact main "
+
+/// `unitPrice` becomes `unit_price`.
+pub fn snake(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            if i > 0 && (is_small(name.byte(i - 1)) || i + 1 < name.len() && is_small(name.byte(i + 1)) && name.byte(i - 1) != '_') { out.push_byte('_') }
+            out.push_byte(c + 32)
+        } else { out.push_byte(if c == '$' { '_' } else { c }) }
+    }
+    let s = out.to_str() ?? name.clone()
+    if RESERVED.contains(" $s ") { "${s}_" } else { s }
+}
+
+priv fn is_small(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= '0' && c <= '9' }
+
+/// Gives every variable of a function its name. A name is free again once its block is over.
+pub struct Names { priv wanted: Map<u64, str>, priv given: Map<u64, str>, priv used: Set<u64>, priv called: Set<str>, priv seen: Vec<str> }
+
+pub fn Names.of(wanted: Map<u64, str>, params: Vec<u64>, steps: Vec<Out>) -> Names {
+    let n = Names { wanted: wanted.clone(), given: Map.new(), used: Set.new(), called: Set.new(), seen: [] }
+    for x in steps { n.note(x) }
+    for id in params { n.name(id) }
+    n.block(steps)
+    n
+}
+
+pub fn Names.get(n: Names, id: u64) -> str { n.given.lookup(id) ?? "_" }
+
+priv fn Names.name(mut n: Names, id: u64) {
+    let base = snake(n.wanted.lookup(id) ?? "value")
+    let name = base.clone()
+    let i: u64 = 1
+    while n.seen.contains(name) || n.called.contains(name) {
+        i += 1
+        name = "$base$i"
+    }
+    n.seen.push(name.clone())
+    n.given.insert(id, name)
+}
+
+/// A binding nobody reads is written `_`.
+priv fn Names.bind(mut n: Names, id: u64) { if n.used.contains(id) { n.name(id) } }
+
+priv fn Names.block(mut n: Names, steps: Vec<Out>) {
+    let before = n.seen.len()
+    for x in steps { n.go(x) }
+    n.leave(before)
+}
+
+priv fn Names.leave(mut n: Names, before: u64) { while n.seen.len() > before { let _ = n.seen.pop() ?? "" } }
+
+priv fn Names.shape(mut n: Names, s: Shape) {
+    match s {
+        .One { id, .. } => { n.bind(id) }
+        .Fields { binds, .. } => { for (_, id) in binds { n.bind(id) } }
+        _ => {}
+    }
+}
+
+priv fn Names.note(mut n: Names, o: Out) {
+    match o {
+        .Var(id) => { let _ = n.used.insert(id) }
+        .Run(id) => { let _ = n.used.insert(id) }
+        // a variable with the name of a function that is called next to it would hide it
+        .Call { name, .. } => { let _ = n.called.insert(name.clone()) }
+        .Name(name) => { let _ = n.called.insert(name.clone()) }
+        _ => {}
+    }
+    each_part(o, { x => n.note(x) })
+}
+
+priv fn Names.go(mut n: Names, o: Out) {
+    match o {
+        .Let { id, value, .. } => {
+            n.go(value)
+            n.name(id)
+        }
+        .LetTuple { ids, value } => {
+            n.go(value)
+            for id in ids { n.bind(id) }
+        }
+        .LetElse { pattern, of, other } => {
+            n.go(of)
+            n.block(other)
+            n.shape(pattern)
+        }
+        .For { id, of, steps } => {
+            n.go(of)
+            let before = n.seen.len()
+            n.bind(id)
+            n.block(steps)
+            n.leave(before)
+        }
+        .Loop { id, start, steps, .. } => {
+            n.go(start)
+            let before = n.seen.len()
+            n.name(id)
+            n.block(steps)
+            n.leave(before)
+        }
+        .Each { item, id, of, filter } => {
+            n.go(of)
+            let before = n.seen.len()
+            n.bind(id)
+            if filter is .Some(f) { n.go(f) }
+            n.go(item)
+            n.leave(before)
+        }
+        .Closure { ids, steps, .. } => {
+            let before = n.seen.len()
+            for id in ids { n.bind(id) }
+            n.block(steps)
+            n.leave(before)
+        }
+        .If { cond, yes, no } => {
+            let before = n.seen.len()
+            n.go(cond)
+            n.block(yes)
+            n.leave(before)
+            n.block(no)
+        }
+        // the name holds for the rest of the condition and the first branch
+        .Is { of, pattern } => {
+            n.go(of)
+            n.shape(pattern)
+        }
+        .Match { of, arms } => {
+            n.go(of)
+            n.ways(arms)
+        }
+        .Catch { body, arms } => {
+            n.block(body)
+            n.ways(arms)
+        }
+        .Block(steps) => { n.block(steps) }
+        .Under { head, steps } => {
+            n.go(head)
+            n.block(steps)
+        }
+        .Beside { parts, .. } => { for x in parts { n.block(one(x)) } }
+        .While { cond, steps } => {
+            let before = n.seen.len()
+            n.go(cond)
+            n.block(steps)
+            n.leave(before)
+        }
+        _ => { each_part(o, { x => n.go(x) }) }
+    }
+}
+
+priv fn Names.ways(mut n: Names, arms: Vec<Way>) {
+    for a in arms {
+        let before = n.seen.len()
+        n.shape(a.pattern)
+        if a.guard is .Some(g) { n.go(g) }
+        n.block(a.steps)
+        n.leave(before)
+    }
+}
+
+pub fn each_part(o: Out, f: |Out| -> ()) {
+    match o {
+        .Name(_) => {}
+        .Var(_) => {}
+        .Number { .. } => {}
+        .Run(_) => {}
+        .Text(parts) => { for p in parts { if p is .Hole(of) { f(of) } } }
+        .Field { of, .. } => { f(of) }
+        .Index { of, at } => { f(of); f(at) }
+        .Call { args, .. } => { for x in args { f(x) } }
+        .Method { of, args, .. } => {
+            f(of)
+            for x in args { f(x) }
+        }
+        .Before { of, .. } => { f(of) }
+        .Binary { left, right, .. } => { f(left); f(right) }
+        .Pass(of) => { f(of) }
+        .Record { fields, base, .. } => {
+            for (_, x) in fields { f(x) }
+            if base is .Some(b) { f(b) }
+        }
+        .List(items) => { for x in items { f(x) } }
+        .Tuple(items) => { for x in items { f(x) } }
+        .Each { item, of, filter, .. } => {
+            f(of)
+            if filter is .Some(c) { f(c) }
+            f(item)
+        }
+        .Closure { steps, .. } => { for x in steps { f(x) } }
+        .Range { from, to, .. } => { f(from); f(to) }
+        .Is { of, .. } => { f(of) }
+        .If { cond, yes, no } => {
+            f(cond)
+            for x in yes { f(x) }
+            for x in no { f(x) }
+        }
+        .Match { of, arms } => {
+            f(of)
+            for a in arms {
+                if a.guard is .Some(g) { f(g) }
+                for x in a.steps { f(x) }
+            }
+        }
+        .Catch { body, arms } => {
+            for x in body { f(x) }
+            for a in arms {
+                if a.guard is .Some(g) { f(g) }
+                for x in a.steps { f(x) }
+            }
+        }
+        .Block(steps) => { for x in steps { f(x) } }
+        .Under { head, steps } => {
+            f(head)
+            for x in steps { f(x) }
+        }
+        .Beside { parts, .. } => { for x in parts { f(x) } }
+        .Let { value, .. } => { f(value) }
+        .LetTuple { value, .. } => { f(value) }
+        .LetElse { of, other, .. } => {
+            f(of)
+            for x in other { f(x) }
+        }
+        .Drop(of) => { f(of) }
+        .Set { place, value, .. } => { f(place); f(value) }
+        .For { of, steps, .. } => {
+            f(of)
+            for x in steps { f(x) }
+        }
+        .While { cond, steps } => {
+            f(cond)
+            for x in steps { f(x) }
+        }
+        .Loop { start, steps, .. } => {
+            f(start)
+            for x in steps { f(x) }
+        }
+        .Leave { value, .. } => { if value is .Some(v) { f(v) } }
+    }
+}

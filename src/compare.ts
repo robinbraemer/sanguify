@@ -4,15 +4,11 @@ import { Option } from "effect"
 import * as fs from "node:fs"
 import * as path from "node:path"
 import ts from "typescript"
-import { type Fn, Unsupported, snake } from "./convert.ts"
-import { EffectConverter } from "./effects.ts"
-import { options, writePackage } from "./package.ts"
-import { typeArgs } from "./numbers.ts"
+import type { Signature, Type, TypeDecl } from "./model.ts"
+import { convert, packageName, type Result, writePackage } from "./package.ts"
 import { type Answer, decode, encode } from "./oracle.ts"
 
-interface Case { readonly shown: string; readonly blood: string; readonly extreme: boolean }
-interface Target { readonly name: string; readonly blood: string; readonly decl: ts.VariableDeclaration | ts.FunctionDeclaration; readonly fn: ts.SignatureDeclaration; readonly info: Fn }
-interface Slot { readonly t: ts.Type; readonly key: string | undefined }
+interface Case { readonly shown: string; readonly extreme: boolean }
 
 const random = (seed: number) => () => {
   seed = (seed + 0x6d2b79f5) | 0
@@ -26,141 +22,146 @@ const EXTREME_INTS = [Number.MAX_SAFE_INTEGER, Number.MIN_SAFE_INTEGER]
 const FLOATS = [0, -0, 0.49999999999999994, -0.49999999999999994, -0.5, 1, -1, 0.1, 0.5, 1.5, 2.5, -2.5, 0.30000000000000004, 1e-7, 1e21, 1.5e300, Number.MAX_VALUE, 5e-324, Infinity, -Infinity, NaN]
 const STRINGS = ["", "a", "abc", " ", "ä", "ß", "😀", "e\u0301", "a\nb", "$x ${y}", "\"\\", "0", "a,b,,c", "x".repeat(24)]
 
-export class Comparer extends EffectConverter {
+/** A type in both languages: the original says which values there are, the converted one how they are written. */
+interface Slot { readonly t: ts.Type; readonly ty: Type }
+interface Column extends Slot { readonly changes: boolean }
+interface Target { readonly name: string; readonly blood: string; readonly params: ReadonlyArray<Column>; readonly result: Slot; readonly effect: boolean; readonly errors: ReadonlyArray<{ readonly name: string; readonly type: ts.Type }>; readonly signature: Signature }
+
+/** Makes inputs for the functions of a program and writes them as Blood. */
+class Inputs {
   rand = random(1)
+  private readonly decls: ReadonlyMap<string, TypeDecl>
+  private readonly names: ReadonlyMap<string, string>
+  constructor(private readonly r: Result) {
+    this.decls = new Map(r.converted.types.map((d) => [d.name, d]))
+    this.names = new Map(r.converted.fields.map((f) => [f.name, f.blood]))
+  }
+  /** What a field is called in Blood. */
+  blood(field: string): string { return this.names.get(field) ?? field }
+  fieldsOf(type: string): string[] { return this.decls.get(type)!.cases[0]!.fields.map((f) => this.blood(f.name)) }
+  private get types() { return this.r.reader }
   private int(n: number): number { return Math.floor(this.rand() * n) }
   private pick<A>(xs: ReadonlyArray<A>): A { return xs[this.int(xs.length)]! }
+  private of(t: ts.Symbol): ts.Type { return this.types.checker.getTypeOfSymbol(t) }
 
-  private numeric(s: Slot): boolean { return (this.wide(s.t).flags & ts.TypeFlags.NumberLike) !== 0 }
-  private wide(t: ts.Type): ts.Type { return this.checker.getBaseTypeOfLiteralType(t) }
-  private parts_(s: Slot): Array<{ name: string } & Slot> {
-    return this.fields(s.t).map((p) => ({ name: p.name, t: this.checker.getTypeOfSymbol(p), key: this.symKey(p) }))
+  /** The parts a value is made of. */
+  private fields(s: Slot, tag?: string): Array<{ readonly name: string } & Slot> {
+    const d = this.decls.get((s.ty as { Named: { name: string } }).Named.name)!, c = d.cases.find((x) => x.name === tag) ?? d.cases[0]!
+    return this.types.fields(s.t).map((p) => ({ name: p.name, t: this.of(p), ty: c.fields.find((m) => m.name === p.name)!.ty }))
   }
+  private inside(s: Slot): Slot {
+    const ty = s.ty as { Option?: { of: Type }; List?: { of: Type } }
+    if (ty.List) return { t: this.types.args(this.types.wide(s.t))[0]!, ty: ty.List.of }
+    return { t: this.types.optional(s.t) ? this.types.checker.getNonNullableType(s.t) : this.types.optionArg(s.t), ty: ty.Option!.of }
+  }
+  private items(s: Slot): Slot[] { const xs = (s.ty as { Tuple: { items: Type[] } }).Tuple.items; return this.types.args(s.t).map((t, i) => ({ t, ty: xs[i]! })) }
+  private tagged(t: ts.Type) { const tag = this.types.tag(t); return tag ? { _tag: tag } : {} }
+
   /** Special values of a type, derived from its shape. */
   specials(s: Slot, depth = 0): unknown[] {
-    const t = this.wide(s.t), F = ts.TypeFlags
-    if (this.numeric(s)) return s.key !== undefined && this.nums.isFloat(s.key) ? FLOATS : INTS
-    if (t.flags & F.BooleanLike) return [false, true]
-    if (t.isUnion() && t.types.every((x) => x.flags & F.StringLiteral)) return t.types.map((x) => (x as ts.StringLiteralType).value)
-    if (t.flags & F.StringLike) return STRINGS
-    if (t.flags & (F.Void | F.Undefined)) return [undefined]
-    const one = (x: Slot) => this.specials(x, depth + 1)
-    if (this.kind(t) === "Option") return [Option.none(), ...one({ t: this.optionArg(t), key: this.sub(s.key, 0) }).map(Option.some)]
-    if (this.kind(t) === "Array") {
-      const el = { t: typeArgs(this.checker, t)[0]!, key: this.sub(s.key, 0) }, xs = one(el)
-      return [[], [xs[0]], [xs.at(-1)], xs.slice(0, 6), [xs[1] ?? xs[0], xs[1] ?? xs[0]], ...(depth === 0 ? xs.slice(0, 8).map((x) => [this.value_(el), x, this.value_(el)]) : [])]
+    const one = (x: Slot) => this.specials(x, depth + 1), t = this.types.wide(s.t)
+    if (s.ty === "Bool") return [false, true]
+    if (s.ty === "Text") return t.isUnion() || s.t.isUnion() && s.t.types.every((x) => x.isStringLiteral()) ? (s.t as ts.UnionType).types.map((x) => (x as ts.StringLiteralType).value) : s.t.isStringLiteral() ? [s.t.value] : STRINGS
+    if (s.ty === "Unit" || s.ty === "Never") return [undefined]
+    if (typeof s.ty !== "object") return []
+    if ("Number" in s.ty) return s.ty.Number.slot === 1 ? FLOATS : INTS
+    if ("Option" in s.ty) return this.types.optional(s.t) ? [undefined, ...one(this.inside(s))] : [Option.none(), ...one(this.inside(s)).map(Option.some)]
+    if ("List" in s.ty) {
+      const el = this.inside(s), xs = one(el)
+      return [[], [xs[0]], [xs.at(-1)], xs.slice(0, 6), [xs[1] ?? xs[0], xs[1] ?? xs[0]], ...(depth === 0 ? xs.slice(0, 8).map((x) => [this.value(el), x, this.value(el)]) : [])]
     }
-    if (this.checker.isTupleType(t)) { const xs = typeArgs(this.checker, t).map((x, i) => one({ t: x, key: this.sub(s.key, i) })); return this.rows(xs) }
-    if (t.isUnion()) {
-      if (t.types.some((x) => x.flags & F.Undefined)) return [undefined, ...one({ t: this.checker.getNonNullableType(t), key: s.key })]
-      return t.types.flatMap((x) => one({ t: x, key: s.key }))
-    }
-    const fs = this.parts_({ ...s, t }), tag = t.getProperty("_tag") ? { _tag: this.tag(t) } : {}
-    return this.rows(fs.map(one)).map((r) => ({ ...tag, ...Object.fromEntries(fs.map((f, i) => [f.name, r[i]])) }))
+    if ("Tuple" in s.ty) return this.rows(this.items(s).map(one))
+    if (t.isUnion()) return t.types.flatMap((x) => one({ t: x, ty: s.ty }))
+    const fs = this.fields({ t, ty: s.ty }, this.types.tag(t))
+    return this.rows(fs.map(one)).map((r) => ({ ...this.tagged(t), ...Object.fromEntries(fs.map((f, i) => [f.name, r[i]])) }))
   }
   /** Every special value of every column at least once, not every combination. */
   private rows(cols: ReadonlyArray<ReadonlyArray<unknown>>): unknown[][] {
     const n = Math.max(1, ...cols.map((c) => c.length))
     return Array.from({ length: n }, (_, i) => cols.map((c, j) => c[(i + (i >= c.length ? j : 0)) % c.length]))
   }
-  value_(s: Slot, depth = 0): unknown {
-    const t = this.wide(s.t), F = ts.TypeFlags
+  value(s: Slot, depth = 0): unknown {
+    const go = (x: Slot) => this.value(x, depth + 1), t = this.types.wide(s.t)
     if (this.rand() < 0.15) return this.pick(this.specials(s, 1))
-    if (this.numeric(s)) {
-      if (s.key !== undefined && this.nums.isFloat(s.key)) return this.pick([() => this.rand() * 1000, () => (this.rand() - 0.5) * 10 ** (this.int(30) - 10), () => this.int(2000) / 4 - 100])()
-      return this.pick([() => this.int(20), () => this.int(2000) - 1000, () => this.int(2 ** 31)])()
-    }
-    if (t.flags & F.BooleanLike) return this.rand() < 0.5
-    if (t.flags & F.StringLike) return Array.from({ length: this.int(12) }, () => this.pick([..."abcxyzAB019 ,.-_äöß€😀"])).join("")
-    const go = (x: Slot) => this.value_(x, depth + 1)
-    if (this.kind(t) === "Option") return this.rand() < 0.3 ? Option.none() : Option.some(go({ t: this.optionArg(t), key: this.sub(s.key, 0) }))
-    if (this.kind(t) === "Array") return Array.from({ length: this.int(depth > 1 ? 4 : 9) }, () => go({ t: typeArgs(this.checker, t)[0]!, key: this.sub(s.key, 0) }))
-    if (this.checker.isTupleType(t)) return typeArgs(this.checker, t).map((x, i) => go({ t: x, key: this.sub(s.key, i) }))
-    if (t.isUnion()) {
-      if (t.types.every((x) => x.flags & F.StringLiteral)) return (this.pick(t.types) as ts.StringLiteralType).value
-      if (t.types.some((x) => x.flags & F.Undefined)) return this.rand() < 0.3 ? undefined : go({ t: this.checker.getNonNullableType(t), key: s.key })
-      return go({ t: this.pick(t.types), key: s.key })
-    }
-    if (t.flags & (F.Void | F.Undefined)) return undefined
-    return { ...(t.getProperty("_tag") ? { _tag: this.tag(t) } : {}), ...Object.fromEntries(this.parts_({ ...s, t }).map((f) => [f.name, go(f)])) }
+    if (s.ty === "Bool") return this.rand() < 0.5
+    if (s.ty === "Text") return s.t.isUnion() || s.t.isStringLiteral() ? this.pick(this.specials(s, 1)) : Array.from({ length: this.int(12) }, () => this.pick([..."abcxyzAB019 ,.-_äöß€😀"])).join("")
+    if (typeof s.ty !== "object") return undefined
+    if ("Number" in s.ty) return s.ty.Number.slot === 1
+      ? this.pick([() => this.rand() * 1000, () => (this.rand() - 0.5) * 10 ** (this.int(30) - 10), () => this.int(2000) / 4 - 100])()
+      : this.pick([() => this.int(20), () => this.int(2000) - 1000, () => this.int(2 ** 31)])()
+    if ("Option" in s.ty) { const none = this.rand() < 0.3; return this.types.optional(s.t) ? none ? undefined : go(this.inside(s)) : none ? Option.none() : Option.some(go(this.inside(s))) }
+    if ("List" in s.ty) return Array.from({ length: this.int(depth > 1 ? 4 : 9) }, () => go(this.inside(s)))
+    if ("Tuple" in s.ty) return this.items(s).map(go)
+    if (t.isUnion()) return go({ t: this.pick(t.types), ty: s.ty })
+    return { ...this.tagged(t), ...Object.fromEntries(this.fields({ t, ty: s.ty }, this.types.tag(t)).map((f) => [f.name, go(f)])) }
   }
 
   // ---- values as Blood source
 
-  text_(s: string): string { return this.str(s) }
-  private str(s: string): string {
+  text(s: string): string {
     if (/[\u202a-\u202e\u2066-\u2069]|[\ud800-\udfff](?![\udc00-\udfff])(?<![\ud800-\udbff][\udc00-\udfff])/.test(s)) throw new NoLiteral("text without a Blood literal")
     return `"${s.replace(/[\\"]/g, "\\$&").replace(/\$/g, "$$$$").replace(/\n/g, "\\n").replace(/\t/g, "\\t").replace(/\r/g, "\\r")}"`
   }
   /** `v` as the Blood literal of the type, or an error when the type has no room for it. */
-  lit(v: unknown, s: Slot, at: ts.Node, bare = true): string {
-    const t = this.wide(s.t), F = ts.TypeFlags
-    if (this.numeric(s)) {
+  literal(v: unknown, s: Slot): string {
+    const { ty } = s
+    if (ty === "Bool") return String(v)
+    if (ty === "Text") return this.text(v as string)
+    if (typeof ty !== "object") return "()"
+    if ("Number" in ty) {
       const n = v as number
-      if (s.key !== undefined && this.nums.isFloat(s.key)) {
+      if (ty.Number.slot === 1) {
         if (n !== n) return "std.f64.NAN"
         if (Math.abs(n) === Infinity) return n > 0 ? "std.f64.INFINITY" : "std.f64.NEG_INFINITY"
-        const x = Number.isInteger(n) && Math.abs(n) < 1e21 ? `${Object.is(n, -0) ? "-0" : BigInt(n)}.0` : `${n}`.replace("e+", "e")
-        return x
+        return Number.isInteger(n) && Math.abs(n) < 1e21 ? `${Object.is(n, -0) ? "-0" : BigInt(n)}.0` : `${n}`.replace("e+", "e")
       }
       if (!Number.isInteger(n) || Math.abs(n) >= 2 ** 63) throw new Misfit(`${n} in a 64-bit integer`)
       return `${BigInt(n)}`
     }
-    if (t.flags & F.BooleanLike) return String(v)
-    if (t.flags & F.StringLike || (t.isUnion() && t.types.every((x) => x.flags & F.StringLike))) return this.str(v as string)
-    if (t.flags & (F.Void | F.Undefined | F.Never)) return "()"
-    if (this.kind(t) === "Option") { const o = v as Option.Option<unknown>; return Option.isNone(o) ? ".None" : `.Some(${this.lit(o.value, { t: this.optionArg(t), key: this.sub(s.key, 0) }, at)})` }
-    if (this.kind(t) === "Array") return `[${(v as unknown[]).map((x) => this.lit(x, { t: typeArgs(this.checker, t)[0]!, key: this.sub(s.key, 0) }, at)).join(", ")}]`
-    if (this.checker.isTupleType(t)) return `(${typeArgs(this.checker, t).map((x, i) => this.lit((v as unknown[])[i], { t: x, key: this.sub(s.key, i) }, at)).join(", ")})`
-    if (t.isUnion()) {
-      if (t.types.some((x) => x.flags & F.Undefined)) return v === undefined ? ".None" : `.Some(${this.lit(v, { t: this.checker.getNonNullableType(t), key: s.key }, at)})`
-      const m = t.types.find((x) => this.tag(x) === (v as { _tag: string })._tag)!
-      const b = this.lit(v, { t: m, key: s.key }, at, false)
-      return `${this.ty(t, s.key, at)}.${this.tag(m)}${b === "{}" ? "" : ` ${b}`}`
+    if ("Option" in ty) {
+      const o = v as Option.Option<unknown> | undefined, plain = this.types.optional(s.t)
+      return (plain ? o === undefined : Option.isNone(o!)) ? ".None" : `.Some(${this.literal(plain ? o : (o as Option.Some<unknown>).value, this.inside(s))})`
     }
-    const b = `{ ${this.parts_({ ...s, t }).map((f) => `${snake(f.name)}: ${this.lit((v as Record<string, unknown>)[f.name], f, at)}`).join(", ")} }`.replace("{  }", "{}")
-    return bare ? `${this.struct(t, at)} ${b}` : b
+    if ("List" in ty) return `[${(v as unknown[]).map((x) => this.literal(x, this.inside(s))).join(", ")}]`
+    if ("Tuple" in ty) return `(${this.items(s).map((x, i) => this.literal((v as unknown[])[i], x)).join(", ")})`
+    if (!("Named" in ty)) throw new NoLiteral("value without a Blood literal")
+    const { name } = ty.Named, union = this.decls.get(name)!.union, tag = (v as { _tag?: string })._tag
+    const t = this.types.wide(s.t), m = t.isUnion() ? t.types.find((x) => this.types.tag(x) === tag)! : t
+    const fs = this.fields({ t: m, ty }, tag).map((f) => `${this.blood(f.name)}: ${this.literal((v as Record<string, unknown>)[f.name], f)}`)
+    return `${name}${union ? `.${tag}` : ""}${fs.length > 0 ? ` { ${fs.join(", ")} }` : union ? "" : " {}"}`
   }
+
+  isTagged(t: ts.Type, v: unknown): boolean { return this.types.tag(t) !== "" && this.types.tag(t) === (v as { _tag?: string })._tag }
 
   // ---- targets
 
-  targets(f: ts.SourceFile): { found: Target[]; skipped: Array<[string, string]>; layers: Map<string, { ts: string; blood: string }> } {
-    const found: Target[] = [], skipped: Array<[string, string]> = [], layers = new Map<string, { ts: string; blood: string }>()
-    for (const s of f.statements) {
-      const ds: Array<ts.VariableDeclaration | ts.FunctionDeclaration> = ts.isFunctionDeclaration(s) ? [s] : ts.isVariableStatement(s) ? [...s.declarationList.declarations] : []
-      for (const d of ds) {
-        const init = ts.isVariableDeclaration(d) ? d.initializer : undefined
-        const fn = ts.isFunctionDeclaration(d) ? d : init && (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) ? init : this.effectFn(init)
-        const name = (d.name as ts.Identifier).text
-        try {
-          const layer = init && this.layerParts(init)
-          if (layer) { layers.set(layer.tag.getText(), { ts: name, blood: this.need(d) }); continue }
-          if (!fn) continue
-          const blood = this.need(d)
-          found.push({ name, blood, decl: d, fn, info: this.fns.get(d) as Fn })
-        } catch (e) { if (!(e instanceof Unsupported)) throw e; skipped.push([name, `${e.at}: ${e.why}`]) }
-      }
-    }
-    return { found, skipped, layers }
-  }
-  params(t: Target): Array<Slot & { mode: string; blood: string; name: string }> {
-    return t.fn.parameters.map((p) => {
-      if (this.kind(this.t(p)) === "Effect" || this.t(p).getCallSignatures().length > 0) throw new Error("takes an effect or a function")
-      const s = { t: this.t(p), key: this.slot(p.name as ts.Identifier) }
-      return { ...s, mode: this.mode(p), blood: this.ty(s.t, s.key, p), name: (p.name as ts.Identifier).text }
+  targets(): Target[] {
+    return this.r.converted.functions.flatMap((signature): Target[] => {
+      const { source } = this.r, name = signature.name
+      const d = source.statements.flatMap((s): ReadonlyArray<ts.VariableDeclaration | ts.FunctionDeclaration> => ts.isFunctionDeclaration(s) ? [s] : ts.isVariableStatement(s) ? s.declarationList.declarations : []).find((x) => x.name?.getText() === name)!
+      const s = d && this.types.checker.getTypeAtLocation(d.name!).getCallSignatures()[0]
+      if (!s) return [] // a constant, or a function inside another one
+      const r = s.getReturnType(), effect = this.types.kind(r) === "Effect", [A, E] = effect ? this.types.effectArgs(r, d) : [r, undefined]
+      const params = this.types.parameters(s, d).map((p, i) => ({ t: p.type, ...signature.params[i]! }))
+      return [{ name, blood: signature.blood, params, result: { t: A, ty: signature.result }, effect, errors: E ? this.types.errors(E, d) : [], signature }]
     })
   }
-  outcome(t: Target): Slot & { effect: boolean; errors: ReadonlyArray<ts.Type> } {
-    const wrapped = ts.isVariableDeclaration(t.decl) && this.effectFn(t.decl.initializer) ? this.t(t.decl).getCallSignatures()[0]!.getReturnType() : undefined
-    const r = wrapped ?? this.checker.getSignatureFromDeclaration(t.fn)!.getReturnType(), key = wrapped ? `${this.nums.id(t.fn)}.fx` : this.ret(t.fn)
-    if (this.kind(r) !== "Effect") return { t: r, key, effect: false, errors: [] }
-    const [A, E] = this.effectArgs(r) as [ts.Type, ts.Type]
-    return { t: A, key: `${key}.0`, effect: true, errors: E.flags & ts.TypeFlags.Never ? [] : E.isUnion() ? E.types : [E] }
-  }
-  errName(e: ts.Type, at: ts.Node): string { return this.errorNames(e, at)[0]! }
 }
 class Misfit extends Error {}
 class NoLiteral extends Error {}
+class NoLayer extends Error {}
+const noLayer = (service: string): never => { throw new NoLayer(`no layer for ${service}`) }
+
+/** A settled type as Blood writes it. */
+const written = (t: Type): string => {
+  if (typeof t === "string") return { Unit: "()", Never: "()", Bool: "bool", Text: "str" }[t]
+  if ("Number" in t) return t.Number.slot === 1 ? "f64" : "i64"
+  if ("Option" in t) return `Option<${written(t.Option.of)}>`
+  if ("List" in t) return `Vec<${written(t.List.of)}>`
+  if ("Tuple" in t) return `(${t.Tuple.items.map(written).join(", ")})`
+  if ("Result" in t) return `Result<${written(t.Result.value)}, ${t.Result.error === "Never" ? "std.tasks.NoError" : written(t.Result.error)}>`
+  return "Named" in t ? t.Named.name : "()"
+}
 
 const show = (v: unknown): string => JSON.stringify(v, (_, x) => typeof x === "number" && (!Number.isFinite(x) || Object.is(x, -0)) ? `<${Object.is(x, -0) ? "-0" : x}>` : x === undefined ? "<undefined>" : x) ?? "undefined"
 
@@ -199,75 +200,68 @@ export interface Report { readonly rows: ReadonlyArray<Row>; readonly skipped: R
 /** Compares every function of `file`; the generated test package goes to `dir`. */
 export const compare = async (file: string, dir: string, { cases = 300, seed = 1, native = false } = {}): Promise<Report> => {
   const notes: string[] = [], rows: Row[] = []
-  const program = ts.createProgram([file], options), src = program.getSourceFile(file)!
-  const c = new Comparer(program, [src], native)
-  c.rand = random(seed)
-  const { found, skipped, layers } = c.targets(src)
-  const name = `${snake(path.basename(file, ".ts").replace(/[^A-Za-z0-9]/g, "_"))}_compare`, out = path.join(dir, name)
+  const name = `${packageName(path.basename(file, ".ts"))}_compare`, out = path.join(dir, name), r = await convert(file, name, { native, all: true })
+  const inputs = new Inputs(r), found = inputs.targets(), skipped = r.refused.map((x): [string, string] => [x.within || path.basename(file), `${x.file}:${x.line}: ${x.why}`])
+  inputs.rand = random(seed)
   fs.mkdirSync(out, { recursive: true })
-  fs.writeFileSync(path.join(out, "original.ts"), original(src, found.map((t) => t.name), [...layers.values()].map((l) => l.ts)))
+  fs.writeFileSync(path.join(out, "original.ts"), original(r.source, found.map((t) => t.name), [...r.layers.values()]))
   const ts_ = new Original(path.join(out, "original.ts"))
-
-  c.render(name) // settles which functions print
   const chunks: string[] = [], tested = new Map<string, Case[]>()
   for (const t of found) {
-    if (t.info.extras.has("std.sys.Stdio")) { skipped.push([t.name, "prints instead of returning"]); continue }
+    if (t.signature.prints) { skipped.push([t.name, "prints instead of returning"]); continue }
+    if (t.params.some((p) => typeof p.ty === "object" && "Action" in p.ty)) { skipped.push([t.name, "takes an effect"]); continue }
     try {
-      const ps = c.params(t), r = c.outcome(t), list: Case[] = [], at = t.fn
-      const cols = ps.map((p) => c.specials(p))
-      const inputs: Array<{ args: unknown[]; extreme: boolean }> = []
-      cols.forEach((col, i) => { for (const v of col) inputs.push({ args: ps.map((p, j) => j === i ? v : c.value_(p)), extreme: false }) })
-      const extra = ps.length === 0 ? 1 : cases
-      for (let i = 0; i < extra; i++) inputs.push({ args: ps.map((p) => c.value_(p)), extreme: false })
-      ps.forEach((p, i) => { if (p.blood === "i64") for (const v of EXTREME_INTS) inputs.push({ args: ps.map((q, j) => j === i ? v : c.value_(q)), extreme: true }) })
+      const ps = t.params, list: Case[] = [], cols = ps.map((p) => inputs.specials(p)), all: Array<{ args: unknown[]; extreme: boolean }> = []
+      const add = (i: number, v: unknown, extreme: boolean) => all.push({ args: ps.map((p, j) => j === i ? v : inputs.value(p)), extreme })
+      cols.forEach((col, i) => { for (const v of col) add(i, v, false) })
+      for (let i = 0; i < (ps.length === 0 ? 1 : cases); i++) add(-1, undefined, false)
+      ps.forEach((p, i) => { if (typeof p.ty === "object" && "Number" in p.ty && p.ty.Number.slot === 0) for (const v of EXTREME_INTS) add(i, v, true) })
       let blocks: string[] = [], thrown = 0, slow = 0, hidden = 0, large = 0
-      const flush = () => { if (blocks.length) chunks.push(`fn check__${chunks.length}() needs { std.sys.Stdio, std.tasks.Tasks${t.info.row.needs.map((n) => `, ${n}`).join("")} } {\n${blocks.join("\n")}\n}`); blocks = [] }
+      const flush = () => { if (blocks.length) chunks.push(`fn check__${chunks.length}() needs { std.sys.Stdio, std.tasks.Tasks${t.signature.needs.map((n) => `, ${n}`).join("")} } {\n${blocks.join("\n")}\n}`); blocks = [] }
       const first = chunks.length
-      for (const { args, extreme } of inputs) {
+      for (const { args, extreme } of all) {
         const shown = args.map(show).join(", ")
-        const lets = args.map((a, i) => `    let a${i}: ${ps[i]!.blood} = ${c.lit(a, ps[i]!, at)}`)
-        const call = `${t.blood}(${ps.map((p, i) => p.mode === "mut" ? `mut a${i}` : `a${i}`).join(", ")})`
+        const lets = args.map((a, i) => `    let a${i}: ${written(ps[i]!.ty)} = ${inputs.literal(a, ps[i]!)}`)
+        const call = `${t.blood}(${ps.map((p, i) => p.changes ? `mut a${i}` : `a${i}`).join(", ")})`
         let test: string, expected: string
         try {
-          const a = await ts_.call(t.name, r.effect, args)
+          const a = await ts_.call(t.name, t.effect, args)
           if (a === undefined) { slow++; continue }
           if (a.kind === "defect") { thrown++; continue }
           if (JSON.stringify(a.value).length > 20000) { large++; continue }
           const value = decode(a.value), error = a.kind === "error" ? value : undefined, after = a.args.map(decode)
-          const post = ps.map((p, i) => p.mode === "mut" ? ` && a${i} == ${c.lit(after[i], p, at)}` : "").join("")
-          const rt = c.ty(r.t, r.key, at)
+          const post = ps.map((p, i) => p.changes ? ` && a${i} == ${inputs.literal(after[i], p)}` : "").join("")
+          const rt = written(t.result.ty)
           if (error !== undefined) {
             expected = `fail ${show(error)}`
-            const e = r.errors.find((x) => (x.getProperty("_tag") && c.tag(x)) === (error as { _tag?: string })._tag) ?? r.errors[0]!
-            const n = c.errName(e, at), prim = typeof error !== "object"
-            const fields = prim ? ["error"] : c.fields(e).map((f) => snake(f.name))
-            const lit = prim ? `${n} { error: ${typeof error === "string" ? c.text_(error) : error} }` : c.lit(error, { t: e, key: undefined }, at)
-            test = `try { let _ = ${call}?\nfalse } catch { ${fields.length ? `${n} { ${fields.join(", ")} } => ${n} { ${fields.join(", ")} } == ${lit}` : `${n} { .. } => true`}${r.errors.length > 1 ? ", _ => false" : ""} }${post}`
+            const e = t.errors.find((x) => inputs.isTagged(x.type, error)) ?? t.errors[0]!, n = e.name, prim = typeof error !== "object", fields = inputs.fieldsOf(n)
+            const lit = prim ? `${n} { error: ${typeof error === "string" ? inputs.text(error) : error} }` : inputs.literal(error, { t: e.type, ty: { Named: { name: n } } })
+            test = `try { let _ = ${call}?\nfalse } catch { ${fields.length ? `${n} { ${fields.join(", ")} } => ${n} { ${fields.join(", ")} } == ${lit}` : `${n} { .. } => true`}${t.errors.length > 1 ? ", _ => false" : ""} }${post}`
           } else {
             expected = show(value)
-            const same = rt === "f64" ? `same__(r, ${c.lit(value, r, at)}, "${t.blood} ${list.length}")` : rt === "()" ? "true" : `"\${r}" == "\${want}"`
-            const want = same.includes("want") ? `let want: ${rt} = ${c.lit(value, r, at)}\n` : ""
-            const body = `{ ${want}let r = ${call}${r.errors.length ? "?" : ""}\n${same} }`
-            test = `${r.errors.length ? `try ${body} catch { _ => false }` : body}${post}`
+            const same = rt === "f64" ? `same__(r, ${inputs.literal(value, t.result)}, "${t.blood} ${list.length}")` : rt === "()" ? "true" : `"\${r}" == "\${want}"`
+            const want = same.includes("want") ? `let want: ${rt} = ${inputs.literal(value, t.result)}\n` : ""
+            const body = `{ ${want}let r = ${call}${t.errors.length ? "?" : ""}\n${same} }`
+            test = `${t.errors.length ? `try ${body} catch { _ => false }` : body}${post}`
           }
         } catch (e) {
-          if (e instanceof Misfit) { list.push({ shown: `${shown} gives ${e.message}`, blood: "", extreme }); blocks.push(`report__("${t.blood}", ${list.length - 1}, false)`); continue }
+          if (e instanceof Misfit) { list.push({ shown: `${shown} gives ${e.message}`, extreme }); blocks.push(`report__("${t.blood}", ${list.length - 1}, false)`); continue }
           if (!(e instanceof NoLiteral)) throw e // a fault of this test, not of the input
           hidden++; continue
         }
-        list.push({ shown: `${shown} should give ${expected}`, blood: "", extreme })
+        list.push({ shown: `${shown} should give ${expected}`, extreme })
         blocks.push(`std.sys.Stdio.write_out("@ ${t.blood} ${list.length - 1}\\n") ?? ()\n{\n${lets.join("\n")}\n    let ok: bool = ${test}\n    report__("${t.blood}", ${list.length - 1}, ok)\n}`)
         if (blocks.length >= 25) flush()
       }
       flush()
-      const need = [...new Set(t.info.row.needs)].map((n) => { const l = layers.get(n); if (!l) throw new Error(`no layer for ${n}`); return l.blood })
+      const need = [...new Set(t.signature.needs)].map((n) => r.layers.get(n) ?? noLayer(n))
       for (let i = first; i < chunks.length; i++) chunks[i] += `\nfn run__${i}() needs { std.sys.Stdio, std.tasks.Tasks } { ${need.length ? `provide { ${need.join(", ")} } { check__${i}() }` : `check__${i}()`} }`
       tested.set(t.name, list)
       if (slow) notes.push(`${t.name}: ${slow} inputs skipped, the original takes too long`)
       if (thrown) notes.push(`${t.name}: ${thrown} inputs skipped, the original throws there`)
       if (large) notes.push(`${t.name}: ${large} inputs skipped, the result is too large to compare`)
       if (hidden) notes.push(`${t.name}: ${hidden} inputs skipped, no Blood literal for the result`)
-    } catch (e) { if (e instanceof Unsupported) skipped.push([t.name, e.why]); else skipped.push([t.name, (e as Error).message]) }
+    } catch (e) { if (!(e instanceof NoLayer)) throw e; skipped.push([t.name, e.message]) }
   }
   ts_.close()
   const support = `fn report__(name: str, i: i64, ok: bool) needs { std.sys.Stdio } { if !ok { std.sys.Stdio.write_out("! $name $i\\n") ?? () } }
@@ -286,7 +280,7 @@ ${chunks.map((_, i) => `        if from <= ${i} { std.sys.Stdio.write_out("# ${i
             run__${i}() }`).join("\n")}
     }
 }`
-  writePackage(out, name, [c.render(name).replace(/(@derive\([^)]*Eq)\)/g, "$1, Show)"), ...chunks, support].join("\n\n") + "\n", c.exact)
+  writePackage(out, name, [r.converted.text.replace(/(@derive\([^)]*Eq)\)/g, "$1, Show)"), ...chunks, support].join("\n\n") + "\n", r.converted.exact)
   const build = Bun.spawnSync(["blood", "build", "-o", "app"], { cwd: out })
   if (build.exitCode !== 0) return { rows, skipped, notes, error: `Blood refuses the converted program:\n${(build.stdout.toString() + build.stderr.toString()).slice(0, 1500)}` }
   const by = new Map(found.map((t) => [t.blood, t.name])), bad: Array<{ name: string; i: number }> = [], ran = new Map<string, Set<number>>(), lines: string[] = []

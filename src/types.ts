@@ -1,0 +1,201 @@
+// What the TypeScript checker knows, in the words of the model.
+import * as path from "node:path"
+import ts from "typescript"
+import type { Member, Type, TypeDecl } from "./model.ts"
+
+const F = ts.TypeFlags
+
+/** Code without an exact counterpart. */
+export class Unsupported { constructor(readonly file: string, readonly line: number, readonly why: string) {} }
+
+export const typeArgs = (checker: ts.TypeChecker, t: ts.Type): readonly ts.Type[] =>
+  t.aliasTypeArguments ?? ((t as ts.ObjectType).objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(t as ts.TypeReference) : [])
+
+/** The expression without parentheses and type annotations. */
+export const strip = (e: ts.Expression): ts.Expression =>
+  ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isNonNullExpression(e) || ts.isSatisfiesExpression(e) ? strip(e.expression) : e
+
+export class Types {
+  readonly checker: ts.TypeChecker
+  protected ids = 0
+  readonly decls = new Map<string, TypeDecl>()
+  private shapes = new Map<ts.Type, string>()
+
+  constructor(readonly program: ts.Program, readonly files: ReadonlyArray<ts.SourceFile>) { this.checker = program.getTypeChecker() }
+
+  /** Numbers for expressions, variables and number types come from the same row. */
+  protected next(): number { return this.ids++ }
+
+  // ---------------------------------------------------------------- places in the source
+
+  no(n: ts.Node, why: string): never {
+    const f = n.getSourceFile()
+    throw new Unsupported(path.basename(f.fileName), this.line(n), why)
+  }
+  protected line(n: ts.Node): number { const f = n.getSourceFile(); return f.getLineAndCharacterOfPosition(n.getStart()).line + 1 }
+  inFiles(n: ts.Node | undefined): boolean { return !!n && this.files.includes(n.getSourceFile()) }
+  sym(n: ts.Node): ts.Symbol | undefined {
+    const s = ts.isShorthandPropertyAssignment(n.parent) && n.parent.name === n ? this.checker.getShorthandAssignmentValueSymbol(n.parent) : this.checker.getSymbolAtLocation(n)
+    return s && s.flags & ts.SymbolFlags.Alias ? this.checker.getAliasedSymbol(s) : s
+  }
+
+  // ---------------------------------------------------------------- library calls
+
+  /** `Effect.map` for a call or name that belongs to the effect package or a JS global, else undefined. */
+  lib(n: ts.Expression): string | undefined {
+    if (ts.isPropertyAccessExpression(n) && ts.isIdentifier(n.expression)) {
+      const d = this.checker.getSymbolAtLocation(n.expression)?.declarations?.[0]
+      if (d && (ts.isImportSpecifier(d) || ts.isNamespaceImport(d) || ts.isImportClause(d))) return `${ts.isImportSpecifier(d) ? (d.propertyName ?? d.name).text : path.basename(this.importPath(d))}.${n.name.text}`
+      if (d && !this.inFiles(d) && ["Math", "Number", "Array", "Object", "console", "JSON", "String", "Date"].includes(n.expression.text)) return `js.${n.expression.text}.${n.name.text}`
+    }
+    if (ts.isIdentifier(n)) {
+      const d = this.checker.getSymbolAtLocation(n)?.declarations?.[0]
+      if (d && ts.isImportSpecifier(d) && !this.importPath(d).startsWith(".")) return `${path.basename(this.importPath(d))}.${(d.propertyName ?? d.name).text}`
+      if (!d && n.text === "undefined") return "undefined"
+    }
+    return undefined
+  }
+  private importPath(n: ts.Node): string {
+    while (!ts.isImportDeclaration(n)) n = n.parent
+    return (n.moduleSpecifier as ts.StringLiteral).text
+  }
+  libCall(n: ts.Node): string | undefined { return ts.isCallExpression(n) ? this.lib(n.expression) : undefined }
+  /** The generator behind `Effect.fn("name")(function* () {})` or `Effect.fn(function* () {})`. */
+  effectFn(n: ts.Node | undefined): ts.FunctionExpression | undefined {
+    if (!n || !ts.isCallExpression(n)) return undefined
+    const is = (x: ts.Node) => ["Effect.fn", "Effect.fnUntraced"].includes(this.libCall(x) ?? "")
+    const g = n.arguments[0]
+    return (is(n) || is(n.expression)) && n.arguments.length === 1 && g && ts.isFunctionExpression(g) && g.asteriskToken ? g : undefined
+  }
+
+  /** The parameters of a function. `Effect.fn` collects them in one, `(...args: [a: A, b: B])`. */
+  parameters(s: ts.Signature, at: ts.Node): ReadonlyArray<{ readonly name: string; readonly type: ts.Type }> {
+    return s.getParameters().flatMap((p) => {
+      const type = this.checker.getTypeOfSymbolAtLocation(p, at)
+      const d = p.valueDeclaration
+      if (!d || !ts.isParameter(d) || !d.dotDotDotToken || !this.checker.isTupleType(type)) return [{ name: p.name, type }]
+      return this.args(type).map((x, i) => ({ name: `${p.name}${i}`, type: x }))
+    })
+  }
+
+  // ---------------------------------------------------------------- types
+
+  /** Literal types are widened: `"a" | "b"` is text here. */
+  wide(t: ts.Type): ts.Type { return this.checker.getBaseTypeOfLiteralType(t) }
+  t(n: ts.Node): ts.Type { return this.wide(this.checker.getTypeAtLocation(n)) }
+  kind(t: ts.Type): string {
+    const names = (x: ts.Type) => x.aliasSymbol?.name ?? x.symbol?.name ?? ""
+    const n = names(t)
+    if (["Option", "Effect", "Exit", "Result", "Either", "Fiber", "Deferred", "Ref", "Layer"].includes(n)) return n
+    if (t.isUnion() && t.types.length === 2 && t.types.every((x) => ["Some", "None"].includes(names(x)))) return "Option"
+    if (t.isUnion() && t.types.some((x) => names(x) === "Failure") && t.types.some((x) => names(x) === "Success")) return "Exit"
+    if (t.isUnion() && t.types.every((x) => names(x) === "Effect")) return "Effect"
+    if (n === "Some" || n === "None") return "Option"
+    return n === "Array" || n === "ReadonlyArray" || this.checker.isArrayType(t) ? "Array" : ""
+  }
+  args(t: ts.Type): readonly ts.Type[] { return typeArgs(this.checker, t) }
+  optionArg(t: ts.Type): ts.Type {
+    if (t.isUnion()) return this.optionArg(t.types.find((x) => this.args(x).length > 0 && !(this.args(x)[0]!.flags & F.Never)) ?? t.types[0]!)
+    return this.args(t)[0]!
+  }
+  /** `[A, E, R]`; branches such as `fail | succeed` are merged. */
+  effectArgs(t: ts.Type, at: ts.Node): readonly [ts.Type, ts.Type, ts.Type] {
+    const list = t.isUnion() ? t.types.map((x) => this.args(x)) : [this.args(t)]
+    const merge = (i: number): ts.Type => {
+      const xs = [...new Set(list.map((a) => this.wide(a[i] ?? this.no(at, "effect type"))))].filter((x) => !(x.flags & F.Never))
+      if (xs.length <= 1) return xs[0] ?? list[0]![i]!
+      return this.no(at, "branches with different effect types")
+    }
+    return [merge(0), merge(1), merge(2)]
+  }
+  /** May be missing: `T | undefined`. */
+  optional(t: ts.Type): boolean { return t.isUnion() && t.types.some((x) => x.flags & (F.Undefined | F.Null)) }
+  isUnit(t: ts.Type): boolean { return (t.flags & (F.Void | F.Undefined)) !== 0 }
+  isNumber(t: ts.Type): boolean { return (t.flags & F.NumberLike) !== 0 }
+  isText(t: ts.Type): boolean { return (t.flags & F.StringLike) !== 0 || (t.isUnion() && t.types.every((x) => x.flags & F.StringLike)) }
+  isBool(t: ts.Type): boolean { return (t.flags & F.BooleanLike) !== 0 || (t.isUnion() && t.types.every((x) => x.flags & F.BooleanLike)) }
+
+  private isError(t: ts.Type): boolean { return !!t.getProperty("_tag") && !!t.getProperty("stack") }
+  fields(t: ts.Type): ts.Symbol[] {
+    const err = this.isError(t)
+    const own = (p: ts.Symbol) => { const d = p.declarations?.[0]; return !!d && this.inFiles(d) && !ts.isClassDeclaration(d) }
+    return this.checker.getPropertiesOfType(t).filter((p) => p.name !== "_tag" && !p.name.startsWith("__@") && !(err && !own(p)))
+  }
+  tag(m: ts.Type): string {
+    const p = m.getProperty("_tag"), t = p && this.checker.getTypeOfSymbol(p)
+    return t && t.isStringLiteral() ? t.value : ""
+  }
+
+  /** The model's type. Every call makes new number slots, the core finds out which belong together. */
+  type(t0: ts.Type, at: ts.Node): Type {
+    const t = this.wide(t0)
+    if (this.isNumber(t)) { if (t.flags & F.EnumLike) return this.no(at, "enum"); return { Number: { slot: this.next() } } }
+    if (this.isBool(t)) return "Bool"
+    if (this.isText(t)) return "Text"
+    if (t.flags & F.Never) return "Never"
+    if (this.isUnit(t)) return "Unit"
+    const arg = (i: number) => this.type(this.args(t)[i]!, at)
+    const k = this.kind(t)
+    if (k === "Option") return { Option: { of: this.type(this.optionArg(t), at) } }
+    if (k === "Array") return { List: { of: arg(0) } }
+    if (k === "Exit") return { Result: { value: arg(0), error: this.single(this.args(t)[1]!, at) } }
+    if (k === "Effect" || k === "Fiber" || k === "Deferred" || k === "Ref" || k === "Layer" || k === "Result" || k === "Either") return this.no(at, `${k} stored as a value`)
+    if (t.isUnion()) {
+      if (this.optional(t)) return { Option: { of: this.type(this.checker.getNonNullableType(t), at) } }
+      if (t.types.every((x) => this.tag(x) !== "")) return { Named: { name: this.union(t, at) } }
+      return this.no(at, `union ${this.show(t)}`)
+    }
+    if (this.checker.isTupleType(t)) return { Tuple: { items: this.args(t).map((x) => this.type(x, at)) } }
+    if (t.flags & F.TypeParameter) return this.no(at, "generic function")
+    if (t.flags & (F.Any | F.Unknown)) return this.no(at, "unknown or any")
+    if (t.getCallSignatures().length > 0) return this.no(at, "function stored as a value")
+    if (t.flags & F.Object) return { Named: { name: this.record(t, at) } }
+    return this.no(at, `type ${this.show(t)}`)
+  }
+  show(t: ts.Type): string { return this.checker.typeToString(t).slice(0, 60) }
+  private single(e: ts.Type, at: ts.Node): Type {
+    const xs = this.errors(e, at)
+    return xs.length === 1 ? { Named: { name: xs[0]!.name } } : xs.length === 0 ? "Never" : this.no(at, "exit with several error types")
+  }
+  /** The errors behind an effect's error type. Blood wants a name for each, so text and numbers get a record around them. */
+  errors(e: ts.Type, at: ts.Node): ReadonlyArray<{ readonly name: string; readonly type: ts.Type }> {
+    if (e.flags & F.Never) return []
+    const found = new Map<string, ts.Type>()
+    for (const x of e.isUnion() ? e.types : [e]) found.set(this.isText(x) ? this.wrapper("Failure", "Text") : this.isNumber(x) ? this.wrapper("FailureCode", undefined) : this.record(x, at), x)
+    return [...found].map(([name, type]) => ({ name, type })).sort((a, b) => a.name < b.name ? -1 : 1)
+  }
+  private wrapper(name: string, ty: Type | undefined): string {
+    if (!this.decls.has(name)) this.decls.set(name, { name, union: false, cases: [{ name, fields: [{ name: "error", ty: ty ?? { Number: { slot: this.next() } } }] }] })
+    return name
+  }
+  private members(t: ts.Type, at: ts.Node): Member[] { return this.fields(t).map((p) => ({ name: p.name, ty: this.type(this.checker.getTypeOfSymbol(p), at) })) }
+  record(t: ts.Type, at: ts.Node): string {
+    const old = this.shapes.get(t)
+    if (old !== undefined) return old
+    const d = t.symbol?.declarations?.[0]
+    if (d && !this.inFiles(d)) return this.no(at, `library type ${this.show(t).slice(0, 40)}`)
+    if (d && ts.isClassDeclaration(d) && d.members.length > 0) return this.no(at, "class with members")
+    const base = t.aliasSymbol?.name ?? (t.symbol && !t.symbol.name.startsWith("__") ? t.symbol.name : undefined) ?? "Record" + this.fields(t).map((p) => p.name[0]!.toUpperCase() + p.name.slice(1)).join("")
+    return this.shape(t, base, (name) => ({ name, union: false, cases: [{ name, fields: this.members(t, at) }] }))
+  }
+  private union(t: ts.UnionType, at: ts.Node): string {
+    const old = this.shapes.get(t)
+    if (old !== undefined) return old
+    return this.shape(t, t.aliasSymbol?.name ?? this.no(at, "tagged union without a name"), (name) => ({ name, union: true, cases: t.types.map((m) => ({ name: this.tag(m), fields: this.members(m, at) })) }))
+  }
+  /** Two types with the same name and different fields both need one. */
+  private shape(t: ts.Type, base: string, make: (name: string) => TypeDecl): string {
+    const plain = (d: TypeDecl) => JSON.stringify(d.cases.map((c) => [d.union ? c.name : "", c.fields]), (k, v) => k === "slot" ? 0 : v)
+    let name = base
+    for (let i = 2; ; name = `${base}${i++}`) {
+      const there = this.decls.get(name)
+      this.shapes.set(t, name)
+      if (!there) this.decls.set(name, { name, union: false, cases: [] })
+      try {
+        const d = make(name)
+        if (!there) { this.decls.set(name, d); return name }
+        if (there.union === d.union && plain(there) === plain(d)) return name
+      } catch (e) { this.shapes.delete(t); if (!there) this.decls.delete(name); throw e }
+    }
+  }
+}

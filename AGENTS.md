@@ -49,8 +49,8 @@ bun run fuzz --seed 7                 # 60 random functions
 - **One adapter per language.** It reads what the code means, not only its types: what a function needs, how it fails, how a division rounds, who shares an object. It also runs the original for the comparison.
 - **One core for all languages.** It decides on numbers, borrowing and layout, and prints. Nothing in it knows the source language, and what the adapter hands over must fit more than one.
 - **Gaps instead of a stop.** Convert every function that can be converted and report all refusals at once. What an agent writes for a gap lives in a file of its own, survives the next conversion and is compared like the rest.
-- **Blood's own syntax tree, not text.** Take the tree and the parser from `compiler/syntax` at a fixed commit, so a change in Blood shows up when we update, not in someone's output. Print it ourselves: `compiler/print` writes the program after names are resolved, which isn't how a person writes it. Don't add code that inspects generated strings.
-- **Blood wherever possible.** Adapter and core should end up in Blood, talking to the checker as a separate process.
+- **A tree, not text.** The core builds a tree of Blood code and a printer lays it out. The tree is our own: the one in Blood's `compiler/syntax` has no `+=` or `..=`, because its parser rewrites them, and it can't be used without the whole compiler. Look again when Blood offers it as a package. Don't add code that inspects generated strings.
+- **Blood wherever possible.** The core is Blood. The user's own `blood` builds it on first use, and it is kept until its source changes. Adapters should follow, talking to the checker as a separate process.
 
 ## Where JavaScript and Blood differ
 
@@ -73,6 +73,7 @@ These have all caused wrong results before:
 
 ## Working with Blood
 
+- Some things the compiler accepts but can't build: a function that calls itself through a closure (a method can), and a derived JSON reader for an enum with more than about 30 cases (write it by hand).
 - Blood is pre-alpha and changes. `blood guide TOPIC` describes the installed version.
 - A number without a typed neighbor needs a suffix: `4i64 % 3`, `0.5f64 > 0.5`.
 - Closures can't be stored. Effects kept in a `const` are written out where they run, and passed effects become closure parameters.
