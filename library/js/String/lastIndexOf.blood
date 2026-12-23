@@ -1,0 +1,16 @@
+/// Where `part` starts for the last time at or before `position`, in UTF-16 units, or -1.
+pub fn last_index_of(s: str, part: str, position: f64) -> i64 {
+    let units = slice_units(s)
+    // NaN stands for the end
+    let to = if position != position || position >= units.to_f64() {
+        units
+    } else if position > 0.0 {
+        position.to_i64()
+    } else {
+        0
+    }
+    if part == "" { return to }
+    let end = std.num.min(slice_offset(s, to) + part.len(), s.len())
+    let at = std.text.rfind(s[0..s.floor_char_boundary(end)], part) catch { _ => return -1 }
+    slice_units(s[0..at])
+}

@@ -1,0 +1,31 @@
+/// Replaces the first `part`, as JavaScript does with a text to search for.
+pub fn replace_first(s: str, part: str, by: str) -> str {
+    let at = s.find(part) catch { _ => return s.clone() }
+    let end = at + part.len()
+    "${s[0..at]}${replace_filled(by, s, at, end)}${s[end..s.len()]}"
+}
+
+/// What stands for the match `s[at..end]`: `$$$$` is a dollar, `$$&` the match, `$$`` what is before
+/// it and `$$'` what is behind it.
+pub fn replace_filled(by: str, s: str, at: u64, end: u64) -> str {
+    let out = ""
+    let done: u64 = 0
+    while true {
+        let dollar = by.find_from("$$", done) catch { _ => break }
+        if dollar + 1 == by.len() { break }
+        out.push(by[done..dollar])
+        done = dollar + 2
+        match by.byte(dollar + 1) {
+            36 => { out.push("$$") }
+            38 => { out.push(s[at..end]) }
+            96 => { out.push(s[0..at]) }
+            39 => { out.push(s[end..s.len()]) }
+            _ => {
+                out.push("$$")
+                done = dollar + 1
+            }
+        }
+    }
+    out.push(by[done..by.len()])
+    out
+}

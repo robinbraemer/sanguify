@@ -1,0 +1,6 @@
+/// Stops where JavaScript throws: at a count that is negative or infinite.
+pub fn repeat(s: str, count: f64) -> str
+    requires count != count || count > -1.0 && count < std.f64.INFINITY
+{
+    if s == "" || !(count >= 1.0) { "" } else { std.text.repeat(s, count.to_u64()) }
+}

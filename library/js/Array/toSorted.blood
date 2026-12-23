@@ -1,0 +1,2 @@
+/// Does a comparison put the second one first? Stops at NaN, where JavaScript promises no order.
+pub fn to_sorted_after(order: f64) -> bool requires order == order { order > 0.0 }

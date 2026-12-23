@@ -1,0 +1,6 @@
+/// The UTF-16 unit at `index`, or nothing. Stops at half a character.
+pub fn char_at(s: str, index: f64) -> str {
+    let at = if index != index { 0.0 } else { std.f64.trunc(index) }
+    // there are never more units than bytes
+    if at < 0.0 || at >= s.len().to_f64() { "" } else { slice(s, at.to_i64(), at.to_i64() + 1) }
+}

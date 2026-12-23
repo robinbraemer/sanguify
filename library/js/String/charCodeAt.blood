@@ -1,0 +1,15 @@
+/// The UTF-16 unit at `index`, or NaN.
+pub fn char_code_at(s: str, index: f64) -> f64 {
+    let left = if index != index { 0.0 } else { std.f64.trunc(index) }
+    if left < 0.0 { return std.f64.NAN }
+    for c in s.chars() {
+        let units = if c > 0xffff { 2.0 } else { 1.0 }
+        if left < units {
+            if c <= 0xffff { return c.to_f64() }
+            let rest = c - 0x10000
+            return (if left == 0.0 { 0xd800 + rest / 0x400 } else { 0xdc00 + rest % 0x400 }).to_f64()
+        }
+        left -= units
+    }
+    std.f64.NAN
+}

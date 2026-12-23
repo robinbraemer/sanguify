@@ -1,0 +1,9 @@
+/// Fills the text up to `length` UTF-16 units. Stops where a character would be cut in half.
+pub fn pad_end(s: str, length: f64, fill: str) -> str {
+    let missing = std.f64.trunc(length) - slice_units(s).to_f64()
+    // also for a length that is NaN
+    if !(missing > 0.0) || fill == "" { return s.clone() }
+    let units = slice_units(fill)
+    let n = missing.to_i64()
+    "$s${slice(std.text.repeat(fill, ((n + units - 1) / units).to_u64()), 0, n)}"
+}

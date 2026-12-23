@@ -1,0 +1,12 @@
+/// The part between two places in UTF-16 units, in either order. Stops where a character would be
+/// cut in half.
+pub fn substring(s: str, start: f64, end: f64) -> str {
+    let a = substring_place(s, start)
+    let b = substring_place(s, end)
+    slice(s, std.num.min(a, b), std.num.max(a, b))
+}
+
+/// A place behind the start and not far behind the end. NaN is the start.
+priv fn substring_place(s: str, at: f64) -> i64 {
+    if at > 0.0 { std.f64.minimum(at, s.len().to_f64()).to_i64() } else { 0 }
+}

@@ -1,0 +1,30 @@
+/// Replaces every `part` from left to right, as JavaScript does with a text to search for.
+pub fn replace_all(s: str, part: str, by: str) -> str {
+    if part == "" { return replace_all_between(s, by) }
+    if !by.contains("$$") { return s.replace(part, by) }
+    let out = ""
+    let done: u64 = 0
+    while true {
+        let at = s.find_from(part, done) catch { _ => break }
+        out.push(s[done..at])
+        done = at + part.len()
+        out.push(replace_filled(by, s, at, done))
+    }
+    out.push(s[done..s.len()])
+    out
+}
+
+/// An empty text is found before, between and behind all UTF-16 units. Stops at a character that
+/// has two, nothing can go between them.
+pub fn replace_all_between(s: str, by: str) -> str {
+    let out = replace_filled(by, s, 0, 0)
+    let at: u64 = 0
+    while at < s.len() {
+        let c = std.text.decode_char(s, at)
+        let end = at + if c.c > 0xffff { 1 } else { c.len }
+        out.push(s[at..end])
+        out.push(replace_filled(by, s, end, end))
+        at = end
+    }
+    out
+}

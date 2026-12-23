@@ -1,0 +1,8 @@
+/// The UTF-16 unit at `index`, counted from the end if negative. Stops at half a character.
+pub fn at_unit(s: str, index: f64) -> Option<str> {
+    let i = if index != index { 0.0 } else { std.f64.trunc(index) }
+    let place = if i < 0.0 { i + slice_units(s).to_f64() } else { i }
+    if place < 0.0 || place >= s.len().to_f64() { return .None }
+    let unit = slice(s, place.to_i64(), place.to_i64() + 1)
+    if unit == "" { .None } else { .Some(unit) }
+}
