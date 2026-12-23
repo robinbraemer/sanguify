@@ -6,11 +6,21 @@ import { convertFile } from "../src/package.ts"
 const HEAD = `import { Console, Context, Data, Deferred, Effect, Fiber, Layer, Option, Ref, Schedule } from "effect"
 class Bad extends Data.TaggedError("Bad")<{ readonly n: number }> {}
 const bad = (n: number): Effect.Effect<number, Bad> => n > 1 ? Effect.fail(new Bad({ n })) : Effect.succeed(n)
+class Out extends Context.Service<Out, { readonly say: (n: number) => Effect.Effect<void> }>()("Out") {}
+const OutLive = Layer.succeed(Out)({ say: (n) => Console.log(\`say \${n}\`) })
+const say = (n: number) => Console.log(\`n \${n}\`)
+const slow = (n: number) => Effect.sleep(n).pipe(Effect.as(n))
+const late = (n: number): Effect.Effect<number, Bad> => Effect.sleep(n).pipe(Effect.andThen(bad(n)))
+const sometimes = (n: number): Effect.Effect<number> => Effect.gen(function* () { if (n > 1) yield* Effect.sleep(n); return n })
+const early = (n: number): Effect.Effect<number> => Effect.gen(function* () { if (n > 1) return n; yield* Effect.sleep(n); return n })
+const forever = (n: number): Effect.Effect<number> => Effect.gen(function* () { while (n > 0) { yield* Effect.sleep(1) } return n })
+const again = (n: number): Effect.Effect<number> => Effect.sleep(1).pipe(Effect.flatMap(() => again(n + 1)))
+const either = (a: Effect.Effect<number>, b: Effect.Effect<number>) => Effect.raceFirst(a, b)
 `
 const cases: Record<string, [reason: string, program: string]> = {
-  "both sides of a race can fail": ["Effect.race with an effect that can fail", "Effect.race(bad(1), bad(2))"],
-  "one side of a race can fail": ["Effect.race with an effect that can fail", "Effect.race(Effect.succeed(1), bad(2))"],
-  "race options": ["Effect.race with options", "Effect.race(Effect.succeed(1), Effect.succeed(2), { onWinner: () => {} })"],
+  "both sides of a race can fail": ["Effect.race with an effect that can fail", "Effect.race(late(1), late(2))"],
+  "one side of a race can fail": ["Effect.race with an effect that can fail", "Effect.race(slow(1), late(2))"],
+  "race options": ["Effect.race with options", "Effect.race(slow(1), slow(2), { onWinner: () => {} })"],
   "repeat returns the schedule's output": ["schedule", "Effect.succeed(5).pipe(Effect.repeat(Schedule.recurs(2)))"],
   "delayed retry": ["schedule", "bad(1).pipe(Effect.retry(Schedule.exponential(10)))"],
   "retry condition": ["schedule", "bad(1).pipe(Effect.retry({ times: 2, while: (e) => e.n > 3 }))"],
@@ -19,6 +29,23 @@ const cases: Record<string, [reason: string, program: string]> = {
   "catchTag with a fallback": ["Effect.catchTag with options", "bad(1).pipe(Effect.catchTag(\"Bad\", () => Effect.succeed(1), () => Effect.succeed(2)))"],
   "fiber": ["Effect.forkChild", "Effect.forkChild(Effect.succeed(1))"],
   "promise": ["Effect.promise", "Effect.promise(() => Promise.resolve(1))"],
+  "concurrent output": ["at the same time that print", "Effect.all([Console.log(\"a\"), Console.log(\"b\")], { concurrency: 2 })"],
+  "concurrent output in a function": ["at the same time that print", "Effect.forEach([1, 2], say, { concurrency: \"unbounded\" })"],
+  "concurrent output in a service": ["at the same time that print", "Effect.gen(function* () { const o = yield* Out; return yield* Effect.forEach([1, 2], (n) => o.say(n), { concurrency: 2 }) }).pipe(Effect.provide(OutLive))"],
+  "race with output": ["at the same time that print", "Effect.raceFirst(slow(5), slow(1).pipe(Effect.tap(() => Console.log(\"b\"))))"],
+  "race without waiting": ["both finish without waiting", "Effect.raceFirst(Effect.succeed(1), Effect.succeed(2))"],
+  "race that may not wait": ["both finish without waiting", "Effect.raceFirst(sometimes(1), Effect.succeed(2))"],
+  "race that ends before it waits": ["both finish without waiting", "Effect.raceFirst(early(1), Effect.succeed(2))"],
+  "race with an endless loop": ["waits in an endless loop", "Effect.raceFirst(slow(5), forever(1))"],
+  "race with an endless recursion": ["waits in an endless loop", "Effect.raceFirst(slow(5), again(1))"],
+  "failure stops an endless loop": ["waits in an endless loop", "Effect.all([bad(2), forever(1)], { concurrency: 2 })"],
+  "two late failures": ["wait and can fail", "Effect.all([late(5), late(1)], { concurrency: 2 })"],
+  "late failures in a list": ["wait and can fail", "Effect.forEach([5, 1], late, { concurrency: 2 })"],
+  "concurrent change": ["change something they share", "Effect.gen(function* () { let c = 0; yield* Effect.forEach([1, 2], (n) => Effect.sync(() => { c = c * 2 + n }), { concurrency: 2 }); return c })"],
+  "concurrent list": ["change something they share", "Effect.gen(function* () { const l: Array<number> = []; yield* Effect.forEach([1, 2], (n) => Effect.sync(() => { l.push(n) }), { concurrency: 2 }); return l.length })"],
+  "concurrent ref": ["change something they share", "Effect.gen(function* () { const r = yield* Ref.make(0); yield* Effect.all([Ref.update(r, (n) => n + 1), Ref.update(r, (n) => n * 5)], { concurrency: 2 }); return yield* Ref.get(r) })"],
+  "all with a limit": ["fewer at a time", "Effect.all([slow(1), slow(2), slow(3)], { concurrency: 2 })"],
+  "effect from outside": ["passed in from outside", "either(slow(1), slow(2))"],
   "never succeeds": ["function whose effect never succeeds", "stop(2)"]
 }
 // JavaScript hands on the same object here, so a copy would lose the change

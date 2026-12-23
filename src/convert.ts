@@ -2,6 +2,7 @@
 // Whatever has no exact counterpart is refused with a reason.
 import * as path from "node:path"
 import ts from "typescript"
+import { Concurrency } from "./concurrency.ts"
 import { Sharing } from "./sharing.ts"
 import { Numbers, typeArgs } from "./numbers.ts"
 
@@ -23,7 +24,8 @@ export class Converter {
   protected fns = new Map<ts.Node, Fn | Unsupported>()
   protected cur!: Fn
   protected bound = new Map<string, string>()      // narrowed option / caught error: source text -> Blood name
-  protected readonly sharing: Sharing
+  /** Places that would behave differently in Blood, with the reason. */
+  protected readonly unsafe: ReadonlyMap<ts.Node, string>
   protected aliases = new Map<ts.Symbol, string>() // const x = yield* Service
   protected locals = new Set<string>()
   protected depthInLoop = 0
@@ -38,7 +40,7 @@ export class Converter {
     this.nums = new Numbers(this.checker)
     for (const f of files) this.flow(f)
     this.nums.settle()
-    this.sharing = new Sharing(this.checker, (n) => this.sym(n), (n) => !!this.callee(n), files)
+    this.unsafe = new Map([...new Sharing(this.checker, (n) => this.sym(n), (n) => !!this.callee(n), files).found, ...new Concurrency(this, files).found])
   }
 
   refusal(n: ts.Node, why: string): Unsupported {

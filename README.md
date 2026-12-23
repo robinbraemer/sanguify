@@ -85,7 +85,7 @@ Transfuse is young. It converts programs that live in one file and use Effect 4.
 | Effects | `gen`, `fn`, `map`, `flatMap`, `tap`, `all`, `forEach`, `raceFirst`, `sleep`, `ensuring`, `exit`, `match` | `promise`, `scoped`, `Stream`, `Schema` |
 | Errors | tagged errors, `catch`, `catchTag`, `catchTags`, `retry` a number of times | schedules with a delay |
 | Services | `Context.Service`, `Layer.succeed`, `Layer.merge` | layers built by an effect |
-| Concurrency | `concurrency` on `all` and `forEach`, `race` between effects that can't fail | fibers, `Deferred`, `Queue` |
+| Concurrency | `concurrency` on `all` and `forEach`, `raceFirst` and `race` if one side waits | fibers, `Deferred`, `Queue`, effects at the same time that print, share state, or wait and can fail |
 | State | `Ref`, local variables, arrays | `Map`, mutable globals, changing an object that has a second name |
 | Language | functions, records, tagged unions, optional fields, `Option` | generics, classes with methods, destructuring, `async` |
 | Modules | one file | your other files, npm packages |

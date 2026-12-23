@@ -134,6 +134,7 @@ export class EffectConverter extends Emitter {
         this.only(a[1], "concurrency")
         const conc = this.concurrency(a[1])
         if (!ts.isArrayLiteralExpression(xs) || xs.elements.some(ts.isSpreadElement) || xs.elements.length < 2) return this.no(x, "Effect.all of a computed collection")
+        if (conc && conc !== "0" && !(Number(conc) >= xs.elements.length)) return this.no(x, "Effect.all with fewer at a time than it has effects")
         const run = xs.elements.map((e) => this.nested(() => this.run(e)))
         if (conc) this.use("std.tasks.Tasks")
         const all = conc ? `all { ${run.join(", ")} }` : `(${run.join(", ")})`
@@ -177,7 +178,7 @@ export class EffectConverter extends Emitter {
     const conc = this.concurrency(a[2]), w = this.value(x)
     if (this.kind(this.t(a[0]!)) !== "Array") return this.no(x, "Effect.forEach over a non-array")
     return this.nested(() => {
-      const xs = this.val(a[0]!), f = strip(a[1]!)
+      const f = strip(a[1]!), { xs, given } = this.list(a[0]!, discard && conc === undefined)
       if (ts.isArrowFunction(f) && f.parameters.length > 1) return this.no(x, "Effect.forEach with an index")
       const v = this.param(f, 0, "x"), out = this.fresh("out")
       // a forked task keeps its borrow, so it names the element by index
@@ -190,11 +191,22 @@ export class EffectConverter extends Emitter {
         const err = E[0]
         const tasks = this.fresh("tasks")
         const join = err ? `.Err(e) => { if failed.is_none() { failed = .Some(move e) } }` : `.Err(_) => {}`
-        return `{\n${pad(`let ${out}: Vec<${T}> = Vec.with_capacity(${this.group(xs)}.len())\n${err ? `let failed: Option<${err}> = .None\n` : ""}scope${conc === "0" ? "" : `(max_concurrency = ${conc})`} {\n${pad(`let ${tasks} = Vec.new_linear<std.tasks.Task<${T}, ${err ?? "std.tasks.NoError"}>>()\nfor ${ix} in 0..${this.group(xs)}.len() { ${tasks}.push_linear(fork { ${step} }) }\n${tasks}.drain_with { move t => match std.tasks.Task.join(move t) { .Ok(r) => { ${out}.push(move r) }, ${join} } }`)}\n}\n${err ? "if move failed is .Some(e) { fail e }\n" : ""}${discard ? "()" : out}`)}\n}`
+        return `{\n${pad(`${given}let ${out}: Vec<${T}> = Vec.with_capacity(${this.group(xs)}.len())\n${err ? `let failed: Option<${err}> = .None\n` : ""}scope${conc === "0" ? "" : `(max_concurrency = ${conc})`} {\n${pad(`let ${tasks} = Vec.new_linear<std.tasks.Task<${T}, ${err ?? "std.tasks.NoError"}>>()\nfor ${ix} in 0..${this.group(xs)}.len() { ${tasks}.push_linear(fork { ${step} }) }\n${tasks}.drain_with { move t => match std.tasks.Task.join(move t) { .Ok(r) => { ${out}.push(move r) }, ${join} } }`)}\n}\n${err ? "if move failed is .Some(e) { fail e }\n" : ""}${discard ? "()" : out}`)}\n}`
       }
-      if (discard) return `for ${v} in ${xs} {\n${pad(this.isUnitText(step) || this.voidStep(f) ? step : `let _ = ${step}`)}\n}`
-      return `{\n${pad(`let ${out}: ${this.ty(w.t, w.key, x)} = Vec.with_capacity(${this.group(xs)}.len())\nfor ${v} in ${xs} { ${out}.push(${step}) }\n${out}`)}\n}`
+      if (discard) {
+        const loop = `for ${v} in ${xs} {\n${pad(this.isUnitText(step) || this.voidStep(f) ? step : `let _ = ${step}`)}\n}`
+        return given ? `{\n${pad(given + loop)}\n}` : loop
+      }
+      return `{\n${pad(`${given}let ${out}: ${this.ty(w.t, w.key, x)} = Vec.with_capacity(${this.group(xs)}.len())\nfor ${v} in ${xs} { ${out}.push(${step}) }\n${out}`)}\n}`
     })
+  }
+  /** A list to go through. One written in place gets a name if it is read more than once or if nothing in it tells the type. */
+  private list(e: ts.Expression, once: boolean): { xs: string; given: string } {
+    const x = strip(e), plain = ts.isArrayLiteralExpression(x) && x.elements.every((i) => ts.isNumericLiteral(i) || ts.isPrefixUnaryExpression(i))
+    const code = this.val(e)
+    if (this.isPlace(e) || (once && !plain)) return { xs: code, given: "" }
+    const xs = this.fresh("items")
+    return { xs, given: `let ${xs}: ${this.ty(this.t(e), this.slot(e), e)} = ${code}\n` }
   }
   private voidStep(f: ts.Expression): boolean {
     const r = this.t(f).getCallSignatures()[0]?.getReturnType()
@@ -443,8 +455,8 @@ export class EffectConverter extends Emitter {
     return !!d && (ts.isArrowFunction(d) || ts.isFunctionExpression(d) || !!this.effectFn(d))
   }
   protected enter(f: Fn, go: () => void, key: ts.Node): void {
-    const shared = [...this.sharing.found].find(([n]) => n.getSourceFile() === key.getSourceFile() && n.pos >= key.pos && n.end <= key.end && (!ts.isSourceFile(key) || !this.inFunction(n)))
-    if (shared) { const e = this.refusal(...shared); this.fns.set(key, e); throw e }
+    const unsafe = [...this.unsafe].find(([n]) => n.getSourceFile() === key.getSourceFile() && n.pos >= key.pos && n.end <= key.end && (!ts.isSourceFile(key) || !this.inFunction(n)))
+    if (unsafe) { const e = this.refusal(...unsafe); this.fns.set(key, e); throw e }
     const saved = [this.cur, this.bound, this.aliases, this.locals, this.top, this.effects, this.piped] as const
     this.cur = f; this.bound = new Map(); this.aliases = new Map(); this.locals = new Set(); this.top = true; this.effects = new Map(); this.piped = undefined
     try { go() } catch (e) { if (e instanceof Unsupported) this.fns.set(key, e); throw e } finally { [this.cur, this.bound, this.aliases, this.locals, this.top, this.effects, this.piped] = saved as any }
@@ -577,8 +589,8 @@ export class EffectConverter extends Emitter {
     if (ts.isForOfStatement(s) && ts.isVariableDeclarationList(s.initializer) && !s.awaitModifier) {
       const v = s.initializer.declarations[0]!.name
       if (!ts.isIdentifier(v) || this.kind(this.t(s.expression)) !== "Array") return this.no(s, "for-of form")
-      const xs = this.val(s.expression)
-      return this.scoped(() => { const n = this.fresh(v.text); this.bound.set(v.text, n); return `for ${n} in ${xs} {\n${pad(this.stmt(this.asBlock(s.statement), end))}\n}` })
+      const { xs, given } = this.list(s.expression, true)
+      return this.scoped(() => { const n = this.fresh(v.text); this.bound.set(v.text, n); return `${given}for ${n} in ${xs} {\n${pad(this.stmt(this.asBlock(s.statement), end))}\n}` })
     }
     if (ts.isWhileStatement(s)) return `while ${this.bool(s.expression)} {\n${pad(this.stmt(this.asBlock(s.statement), end))}\n}`
     if (ts.isForStatement(s)) return this.count(s, end)

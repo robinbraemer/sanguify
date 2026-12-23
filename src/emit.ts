@@ -200,6 +200,8 @@ export class Emitter extends Converter {
     if (l) return this.no(x, l)
     // a literal's length is known here; Blood's own `len` counts bytes, JS counts UTF-16 units
     if (n === "length" && ts.isStringLiteral(this.origin(o))) return `${(this.origin(o) as ts.StringLiteral).text.length}`
+    const size = n === "length" && this.checker.isTupleType(t) ? this.checker.getTypeAtLocation(x) : undefined
+    if (size) return size.isNumberLiteral() && this.isPlace(o) ? `${size.value}` : this.no(x, "length of this tuple")
     if (n === "length") return t.flags & ts.TypeFlags.StringLike ? `std.utf16.utf8_to_utf16(${this.val(o)}).len().to_i64()` : `${this.group(this.val(o))}.len().to_i64()`
     if (["Option", "Exit"].includes(this.kind(t))) return this.no(x, `.${n} without a check right before it`)
     if (t.isUnion()) return this.no(x, "field of an unmatched union")

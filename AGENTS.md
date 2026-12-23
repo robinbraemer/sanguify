@@ -65,6 +65,7 @@ These have all caused wrong results before:
 
 ## Where Effect and Blood differ
 
+- Effect runs an effect until it waits and stops the others once their result isn't needed. Blood runs them on threads and only cuts a `sleep` short. The order of output, the winner of a race and the first error can differ, sometimes only in one run out of twenty.
 - `Effect.raceFirst` is Blood's `race`. `Effect.race` waits for a success, and if both sides fail it reports the earliest error, while Blood's `race_ok` reports the first one in the code.
 - `Effect.repeat` with a schedule returns the schedule's output, with `{ times }` the effect's.
 - Blood catch arms for errors that can't happen are rejected.
