@@ -50,12 +50,16 @@ export class Types {
     if (this.site && f !== this.site.getSourceFile() && this.shared(f)) return this.line(this.site)
     return f.getLineAndCharacterOfPosition(n.getStart()).line + 1
   }
+  /** The name of a field where it is written down: `a`, `"a"`. */
+  protected key(n: ts.PropertyName): string
+  protected key(n: ts.PropertyName | undefined): string | undefined
+  protected key(n: ts.PropertyName | undefined): string | undefined { return n && (ts.isIdentifier(n) || ts.isStringLiteralLike(n) || ts.isNumericLiteral(n)) ? n.text : n?.getText() }
   /** The expression without parentheses and type annotations. A parameter of an inlined function is its argument. */
   strip(e: ts.Expression): ts.Expression {
     if (ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isNonNullExpression(e) || ts.isSatisfiesExpression(e)) return this.strip(e.expression)
     if (this.stands.size > 0 && ts.isPropertyAccessExpression(e) && ts.isIdentifier(e.expression)) {
       // `options.onSuccess`, where the options are written down at the call
-      const o = this.strip(e.expression), p = o !== e.expression && ts.isObjectLiteralExpression(o) ? o.properties.find((q) => q.name?.getText() === e.name.text) : undefined
+      const o = this.strip(e.expression), p = o !== e.expression && ts.isObjectLiteralExpression(o) ? o.properties.find((q) => this.key(q.name) === e.name.text) : undefined
       return p && ts.isPropertyAssignment(p) ? this.strip(p.initializer) : e
     }
     const s = this.stands.size > 0 && ts.isIdentifier(e) ? this.sym(e) : undefined, a = s && this.stands.get(s)
@@ -114,15 +118,24 @@ export class Types {
       const d = p.valueDeclaration
       // with a default the function always has a value
       if (d && ts.isParameter(d) && d.initializer) return [{ name: p.name, type: this.checker.getTypeAtLocation(d) }]
-      if (!d || !ts.isParameter(d) || !d.dotDotDotToken || !this.checker.isTupleType(type)) return [{ name: p.name, type }]
+      if (!d || !ts.isParameter(d) || !d.dotDotDotToken || !this.isTuple(type)) return [{ name: p.name, type }]
       return this.args(type).map((x, i) => ({ name: `${p.name}${i}`, type: x }))
     })
   }
 
   // ---------------------------------------------------------------- types
 
-  /** Literal types are widened: `"a" | "b"` is text here. */
-  wide(t: ts.Type): ts.Type { return this.checker.getBaseTypeOfLiteralType(this.actual(t)) }
+  /** A list of fixed length, unless it is `["a", "b"] as const`, which is just a list that never changes. */
+  protected isTuple(t: ts.Type): boolean {
+    if (!this.checker.isTupleType(t)) return false
+    const of = this.args(t), first = of[0]
+    return !((t as ts.TupleTypeReference).target.readonly && first && of.every((x) => x.isLiteral() && (x.flags & F.StringLike) === (first.flags & F.StringLike)))
+  }
+  /** Literal types are widened: `"a" | "b"` is text here, and so is `string & Brand<"Id">`, which only the checker tells apart. */
+  wide(t0: ts.Type): ts.Type {
+    const t = this.actual(t0), base = t.isIntersection() ? t.types.find((x) => x.flags & (F.StringLike | F.NumberLike)) : undefined
+    return this.checker.getBaseTypeOfLiteralType(base ?? t)
+  }
   /** A type parameter is the type it stands for, also inside `NonNullable<T>`. */
   actual(t: ts.Type): ts.Type {
     if (this.bound.size === 0) return t
@@ -168,7 +181,7 @@ export class Types {
     if (t.isUnion() && t.types.some((x) => names(x) === "Failure") && t.types.some((x) => names(x) === "Success")) return "Exit"
     if (t.isUnion() && t.types.every((x) => names(x) === "Effect")) return "Effect"
     if (n === "Some" || n === "None") return "Option"
-    return n === "Array" || n === "ReadonlyArray" || this.checker.isArrayType(t) ? "Array" : ""
+    return n === "Array" || n === "ReadonlyArray" || this.checker.isArrayType(t) || this.checker.isTupleType(t) && !this.isTuple(t) ? "Array" : ""
   }
   args(t: ts.Type): readonly ts.Type[] { return typeArgs(this.checker, this.actual(t)) }
   optionArg(t: ts.Type): ts.Type {
@@ -223,11 +236,11 @@ export class Types {
       if (t.types.every((x) => this.tag(x) !== "")) return { Named: { name: this.union(t, at) } }
       return this.no(at, `union ${this.show(t)}`)
     }
-    if (this.checker.isTupleType(t)) return { Tuple: { items: this.args(t).map((x) => this.type(x, at)) } }
+    if (this.isTuple(t)) return { Tuple: { items: this.args(t).map((x) => this.type(x, at)) } }
     if (t.flags & F.TypeParameter) return this.no(at, "generic function")
     if (t.flags & (F.Any | F.Unknown)) return this.no(at, "unknown or any")
     if (t.getCallSignatures().length > 0) return this.no(at, "function stored as a value")
-    if (t.flags & F.Object) return { Named: { name: this.record(t, at) } }
+    if (t.flags & F.Object || this.isPlain(t)) return { Named: { name: this.record(t, at) } }
     return this.no(at, `type ${this.show(t)}`)
   }
   show(t: ts.Type): string { return this.checker.typeToString(t).slice(0, 60) }
@@ -252,15 +265,32 @@ export class Types {
     const old = this.shapes.get(t)
     if (old !== undefined) return old
     const d = t.symbol?.declarations?.[0]
-    if (d && !this.inFiles(d)) return this.no(at, `library type ${this.show(t).slice(0, 40)}`)
+    if (!this.isPlain(t) && d && !this.inFiles(d)) return this.no(at, `library type ${this.show(t).slice(0, 40)}`)
     if (d && ts.isClassDeclaration(d) && d.members.length > 0) return this.no(at, "class with members")
-    const base = t.aliasSymbol?.name ?? (t.symbol && !t.symbol.name.startsWith("__") ? t.symbol.name : undefined) ?? "Record" + this.fields(t).map((p) => p.name[0]!.toUpperCase() + p.name.slice(1)).join("")
+    const own = (s: ts.Symbol | undefined) => s && !s.name.startsWith("__") && s.declarations?.some((d) => this.inFiles(d)) ? s.name : undefined
+    const parts = this.fields(t).map((p) => p.name.split(/[^A-Za-z0-9]+/).map((w) => w.slice(0, 1).toUpperCase() + w.slice(1)).join(""))
+    const base = own(t.aliasSymbol) ?? own(t.symbol) ?? this.alias(t) ?? "Record" + (parts.length > 4 ? [...parts.slice(0, 3), "And", parts.length - 3] : parts).join("")
     return this.shape(t, base, (name) => ({ name, union: false, cases: [{ name, fields: this.members(t, at) }] }))
   }
+  /** An object type the checker has worked out, such as `Readonly<Record<"a" | "b", number>>`: only fields with names. */
+  private isPlain(t: ts.Type): boolean {
+    const mapped = t.flags & F.Object && (t as ts.ObjectType).objectFlags & ts.ObjectFlags.Mapped, all = t.isIntersection() && t.types.every((x) => x.flags & F.Object)
+    return !!(mapped || all) && t.getProperties().length > 0 && t.getCallSignatures().length === 0 && this.checker.getIndexInfosOfType(t).length === 0
+  }
+  /** What the program calls a type that has lost its name on the way. */
+  private alias(t: ts.Type): string | undefined {
+    if (!this.aliases_) {
+      this.aliases_ = []
+      for (const f of this.files) for (const s of f.statements) if (ts.isTypeAliasDeclaration(s) && !s.typeParameters) this.aliases_.push([this.checker.getTypeAtLocation(s.name), s.name.text])
+    }
+    const same = (x: ts.Type) => x === t || x.isUnion() && t.isUnion() && x.types.length === t.types.length && x.types.every((y) => t.types.includes(y))
+    return this.aliases_.find(([x]) => same(x))?.[1]
+  }
+  private aliases_: Array<readonly [ts.Type, string]> | undefined
   private union(t: ts.UnionType, at: ts.Node): string {
     const old = this.shapes.get(t)
     if (old !== undefined) return old
-    return this.shape(t, t.aliasSymbol?.name ?? this.no(at, "tagged union without a name"), (name) => ({ name, union: true, cases: t.types.map((m) => ({ name: this.tag(m), fields: this.members(m, at) })) }))
+    return this.shape(t, t.aliasSymbol?.name ?? this.alias(t) ?? this.no(at, "tagged union without a name"), (name) => ({ name, union: true, cases: t.types.map((m) => ({ name: this.tag(m), fields: this.members(m, at) })) }))
   }
   /** Two types with the same name and different fields both need one. */
   private shape(t: ts.Type, base: string, make: (name: string) => TypeDecl): string {

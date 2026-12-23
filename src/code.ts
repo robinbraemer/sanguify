@@ -235,7 +235,7 @@ export abstract class Code extends Types {
       // the length of a text that is written down is known
       const known = this.origin(o)
       if (ts.isStringLiteral(known)) return this.number(x, known.text.length)
-      if (this.checker.isTupleType(t)) { const size = this.checker.getTypeAtLocation(x); return size.isNumberLiteral() && this.isPlace(o) ? this.number(x, size.value) : this.no(x, "length of this tuple") }
+      if (this.isTuple(t)) { const size = this.checker.getTypeAtLocation(x); return size.isNumberLiteral() && this.isPlace(o) ? this.number(x, size.value) : this.no(x, "length of this tuple") }
       if (this.isText(t)) return this.node(x, number(), { TextLength: { of: this.value(o, t) } })
       if (this.kind(t) === "Array") return this.node(x, number(), { Length: { of: this.value(o, t) } })
     }
@@ -243,6 +243,11 @@ export abstract class Code extends Types {
     const of = this.known.get(this.placed(o))
     if (t.isUnion() && !of) return this.no(x, "field of an unmatched union")
     if (n === "_tag") return this.no(x, "_tag outside of a match")
+    return this.field(x, o, n)
+  }
+  private field(x: ts.Expression, o: ts.Expression, n: string): Expr {
+    const t = this.t(o), of = this.known.get(this.placed(o)), is = of?.().ty
+    if (typeof is === "object" && "Named" in is && this.decls.get(is.Named.name)?.union) return this.no(x, "field of an unmatched union")
     const p = this.fields(t).find((f) => f.name === n)
     if (!p) return this.no(x, `property .${n}`)
     return this.node(x, this.type(this.checker.getTypeOfSymbol(p), x), { Field: { of: of ? of() : this.value(o, t), name: n } })
@@ -264,7 +269,8 @@ export abstract class Code extends Types {
   }
   private element(x: ts.ElementAccessExpression): Expr {
     const o = x.expression, t = this.t(o), at = this.strip(x.argumentExpression), ty = () => this.type(this.t(x), x)
-    if (this.checker.isTupleType(t)) return ts.isNumericLiteral(at) ? this.node(x, ty(), { Part: { of: this.value(o, t), at: Number(at.text) } }) : this.no(x, "computed tuple index")
+    if (this.isTuple(t)) return ts.isNumericLiteral(at) ? this.node(x, ty(), { Part: { of: this.value(o, t), at: Number(at.text) } }) : this.no(x, "computed tuple index")
+    if (ts.isStringLiteralLike(at) && this.kind(t) === "" && !t.isUnion()) return this.field(x, o, at.text)
     if (this.kind(t) !== "Array") return this.no(x, "index into something else than an array")
     return this.node(x, ty(), { Index: { of: this.value(o, t), at: this.num(at) } })
   }
@@ -341,9 +347,14 @@ export abstract class Code extends Types {
     const bind = this.param(ts.isIdentifier(x) ? x.text : ts.isPropertyAccessExpression(x) ? x.name.text : "value", { Named: { name: `${name}.${tag}` } })
     return { pattern: { Case: { name: tag, bind } }, learn: () => { if (this.isPlace(x)) this.known.set(this.placed(x), () => this.use(x, bind)) } }
   }
+  /** The only other case of a union. */
+  private leftOver(of: ts.Expression, tag: string): string | undefined {
+    const t = this.t(of), others = this.isTagged(t) ? t.types.map((m) => this.tag(m)).filter((x) => x !== tag) : []
+    return others.length === 1 ? others[0] : undefined
+  }
   /** Asks and goes on with `yes` or `no`. With `keep`, what `yes` learns stays known. */
   protected match(at: ts.Node, test: Test, ty: Type, yes: () => Expr, no: () => Expr, keep = false): Expr {
-    const x = this.strip(test.of), on = this.value(x, this.declared(x))
+    const x = this.strip(test.of), on = this.value(x, test.tag === undefined ? this.declared(x) : this.t(x))
     let pattern: Pattern, learn: () => void
     if (test.tag !== undefined) ({ pattern, learn } = this.caseOf(x, test.tag, at))
     else {
@@ -353,7 +364,17 @@ export abstract class Code extends Types {
     }
     const [there, gone] = test.yes ? [yes, no] : [no, yes]
     const first = (keep ? <A>(f: () => A) => f() : <A>(f: () => A) => this.scoped(f))(() => { learn(); return there() })
-    const arms: Arm[] = [{ pattern, body: first }, { pattern: test.tag !== undefined ? "Any" : "None", body: this.scoped(gone) }]
+    // where a union has two cases, the one that is left has a name as well
+    const left = test.tag === undefined ? undefined : this.leftOver(x, test.tag)
+    let used = false
+    const second = this.scoped(() => {
+      const other = left === undefined ? undefined : this.caseOf(x, left, at)
+      other?.learn()
+      const there = this.known.get(this.placed(x))
+      if (other && there) this.known.set(this.placed(x), () => { used = true; return there() })
+      return { body: gone(), pattern: other?.pattern }
+    })
+    const arms: Arm[] = [{ pattern, body: first }, { pattern: used ? second.pattern! : test.tag !== undefined ? "Any" : "None", body: second.body }]
     return this.node(at, ty === "Never" ? ty : arms.every((a) => a.body.ty === "Never") ? "Never" : ty, { Match: { of: on, arms } })
   }
   /** A condition for a branch. What it checks is known afterwards. */
@@ -393,8 +414,8 @@ export abstract class Code extends Types {
   // ---------------------------------------------------------------- objects and lists
 
   private list(x: ts.ArrayLiteralExpression, want: ts.Type): Expr {
-    const to = this.checker.getNonNullableType(want), t = this.kind(to) === "Array" || this.checker.isTupleType(to) ? to : this.t(x)
-    if (this.checker.isTupleType(t)) {
+    const to = this.checker.getNonNullableType(want), t = this.kind(to) === "Array" || this.isTuple(to) ? to : this.t(x)
+    if (this.isTuple(t)) {
       if (x.elements.some(ts.isSpreadElement)) return this.no(x, "spread in a tuple")
       const types = this.args(t), items = x.elements.map((e, i) => this.value(e, types[i] ?? this.t(e)))
       return this.node(x, this.type(t, x), { Tuple: { items } })
@@ -406,7 +427,7 @@ export abstract class Code extends Types {
   /** The declared type an object literal fills; a tagged union is narrowed by the literal's `_tag`. */
   private object(x: ts.ObjectLiteralExpression, wanted: ts.Type): Expr {
     const want = this.actual(wanted)
-    const to = this.checker.getNonNullableType(want), tagged = x.properties.find((p) => p.name?.getText() === "_tag")
+    const to = this.checker.getNonNullableType(want), tagged = x.properties.find((p) => this.key(p.name) === "_tag")
     const tag = tagged && ts.isPropertyAssignment(tagged) && ts.isStringLiteral(this.strip(tagged.initializer)) ? (this.strip(tagged.initializer) as ts.StringLiteral).text : undefined
     const union = this.isTagged(to), usable = to.getProperties().length > 0 && !(to.flags & (F.TypeParameter | F.Any | F.Unknown))
     const t = union ? to.types.find((m) => this.tag(m) === tag) ?? this.no(x, "case of a union") : usable ? to : this.t(x)
@@ -421,7 +442,7 @@ export abstract class Code extends Types {
         const from = this.value(p.expression, this.t(p.expression))
         if (JSON.stringify(from.ty) === JSON.stringify(ty)) { base = from; continue }
         // another type with the same fields: name them one by one
-        const has = this.fields(this.t(p.expression)), later = x.properties.slice(1).map((q) => q.name?.getText())
+        const has = this.fields(this.t(p.expression)), later = x.properties.slice(1).map((q) => this.key(q.name))
         if (typeof from.kind !== "object" || !("Var" in from.kind || "Field" in from.kind) || has.some((q) => !this.fields(t).some((g) => g.name === q.name))) return this.no(p, "spread of another type")
         for (const f of this.fields(t)) {
           const own = has.find((q) => q.name === f.name)
@@ -432,7 +453,7 @@ export abstract class Code extends Types {
         }
         continue
       }
-      const f = p.name && this.fields(t).find((q) => q.name === p.name!.getText())
+      const f = p.name && this.fields(t).find((q) => q.name === this.key(p.name))
       if (!f) return this.no(p, "extra property")
       const type = this.checker.getTypeOfSymbol(f)
       if (ts.isPropertyAssignment(p)) fields.push({ name: f.name, value: this.value(p.initializer, type) })
@@ -450,7 +471,7 @@ export abstract class Code extends Types {
     const t = this.t(x), a = x.arguments?.[0], name = this.record(t, x), all = this.fields(t)
     const given = a === undefined ? [] : ts.isObjectLiteralExpression(a) ? a.properties : this.no(x, "constructor argument")
     const fields = given.map((p): Given => {
-      const f = p.name && all.find((q) => q.name === p.name!.getText())
+      const f = p.name && all.find((q) => q.name === this.key(p.name))
       if (!f || !(ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p))) return this.no(p, "constructor argument")
       return { name: f.name, value: this.value(ts.isPropertyAssignment(p) ? p.initializer : p.name, this.checker.getTypeOfSymbol(f)) }
     })
@@ -651,7 +672,7 @@ export abstract class Code extends Types {
       if (ts.isIfStatement(s) && this.leaves(s.thenStatement, true)) {
         const test = this.test(s.expression)
         // behind the check its opposite is known, and without a way out of here the rest is the other branch
-        if (rest.length > 0 && test && !test.yes || !this.top && this.leaves(s.thenStatement, false)) {
+        if (rest.length > 0 && test && (!test.yes || test.tag !== undefined && this.leftOver(test.of, test.tag) !== undefined) || !this.top && this.leaves(s.thenStatement, false)) {
           const els = s.elseStatement ? [s.elseStatement, ...rest] : rest
           out.push(this.choose(s, s.expression, () => this.statements(s, this.flat(s.thenStatement), end), () => this.statements(s, els.flatMap((x) => this.flat(x)), end)))
           return done()

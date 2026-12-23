@@ -157,7 +157,7 @@ export class Reader extends Code {
         if (limit && limit !== "unbounded" && !(ts.isNumericLiteral(limit) && Number(limit.text) >= xs.elements.length)) return this.no(x, "Effect.all with fewer at a time than it has effects")
         const parts = xs.elements.map((e) => this.nested(() => this.run(e)))
         if (limit) return this.node(x, ty(), { Together: { parts } })
-        return this.node(x, ty(), this.checker.isTupleType(t) ? { Tuple: { items: parts } } : { List: { items: parts.map((value) => ({ spread: false, value })) } })
+        return this.node(x, ty(), this.isTuple(t) ? { Tuple: { items: parts } } : { List: { items: parts.map((value) => ({ spread: false, value })) } })
       }
     }
     return other()
@@ -189,8 +189,8 @@ export class Reader extends Code {
     const x = o && this.strip(o)
     if (!x) return undefined
     if (!ts.isObjectLiteralExpression(x)) return this.no(x, "computed options")
-    for (const p of x.properties) if (!p.name || !known.includes(p.name.getText()) || !ts.isPropertyAssignment(p)) return this.no(p, `option ${p.name?.getText() ?? "spread"}`)
-    const p = x.properties.find((q) => q.name?.getText() === name)
+    for (const p of x.properties) if (!p.name || !known.includes(this.key(p.name)) || !ts.isPropertyAssignment(p)) return this.no(p, `option ${p.name?.getText() ?? "spread"}`)
+    const p = x.properties.find((q) => this.key(q.name) === name)
     return p && ts.isPropertyAssignment(p) ? this.strip(p.initializer) : undefined
   }
   /** How many effects run at the same time, or nothing if it is one after the other. */
@@ -271,7 +271,7 @@ export class Reader extends Code {
         const o = this.strip(first)
         if (!ts.isObjectLiteralExpression(o)) return this.no(at, "catchTags with computed handlers")
         const now = self.make()
-        return attempt(now, o.properties.map((p) => ts.isPropertyAssignment(p) ? this.handler(errors, p.name.getText(), p.initializer, at, (e) => this.run(e)) : this.no(p, "handler")))
+        return attempt(now, o.properties.map((p) => ts.isPropertyAssignment(p) ? this.handler(errors, this.key(p.name), p.initializer, at, (e) => this.run(e)) : this.no(p, "handler")))
       }
       case "catch": {
         const now = self.make(), g = this.strip(first)
@@ -600,7 +600,7 @@ export class Reader extends Code {
       const service = this.service(c), declared = this.services.get(service)!, shape = this.checker.getContextualType(impl) ?? this.no(x, "layer form")
       if (impl.properties.length !== declared.operations.length) return this.no(impl, "layer with other members than its service")
       const operations = impl.properties.map((p): Function => {
-        const f = ts.isPropertyAssignment(p) ? this.strip(p.initializer) : undefined, at = declared.operations.find((o) => o.name === p.name?.getText())
+        const f = ts.isPropertyAssignment(p) ? this.strip(p.initializer) : undefined, at = declared.operations.find((o) => o.name === this.key(p.name))
         if (!f || !isLambda(f) || !at) return this.no(p, "layer member")
         const s = this.checker.getTypeOfSymbol(this.checker.getPropertyOfType(shape, at.name)!).getCallSignatures()[0]!, r = s.getReturnType()
         return this.fresh(() => {
@@ -764,7 +764,11 @@ export class Reader extends Code {
       else if (ts.isFunctionDeclaration(d) || init && (isLambda(init) || this.effectFn(init))) guard(id, () => this.need(d, d))
     }
     // whoever writes a function gets what its original uses
-    for (const n of this.left.keys()) for (const d of this.reached(undefined, [this.nodes.get(n)!])) if (this.isFunctionOf(d)) guard(n, () => this.need(d, d))
+    for (const n of this.left.keys()) for (const d of this.reached(undefined, [this.nodes.get(n)!])) if (this.isFunctionOf(d)) {
+      // a value that can't be converted only matters to this function
+      if (ts.isVariableDeclaration(d) && !isLambda(this.strip(d.initializer!)) && !this.effectFn(d.initializer)) try { this.need(d, d) } catch (e) { if (!(e instanceof Unsupported)) throw e }
+      else guard(d.name!.getText(), () => this.need(d, d))
+    }
     const place = (d: ts.Node) => this.files.indexOf(d.getSourceFile())
     const order = [...[...this.functions].flatMap(([d, f]) => typeof f === "object" && !(f instanceof Unsupported) ? [{ d, f }] : []), ...this.copies].sort((a, b) => place(a.d) - place(b.d) || a.d.pos - b.d.pos).map((x) => x.f)
     const program: Program = {

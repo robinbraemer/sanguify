@@ -85,7 +85,11 @@ pub fn snake(name: str) -> str {
         if c >= 'A' && c <= 'Z' {
             if i > 0 && (is_small(name.byte(i - 1)) || i + 1 < name.len() && is_small(name.byte(i + 1)) && name.byte(i - 1) != '_') { out.push_byte('_') }
             out.push_byte(c + 32)
-        } else { out.push_byte(if c == '$' { '_' } else { c }) }
+        } else {
+            // a field may have any text as its name
+            if i == 0 && c >= '0' && c <= '9' { out.push_byte('_') }
+            out.push_byte(if is_small(c) { c } else { '_' })
+        }
     }
     let s = out.to_str() ?? name.clone()
     if RESERVED.contains(" $s ") { "${s}_" } else { s }

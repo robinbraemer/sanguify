@@ -9,7 +9,7 @@ text() { { cd exact && blood test && blood test --seeds 20000 } > $logs/text.out
 program() { local r=$(test/program.sh $1 2>&1); echo $r; [[ $r == *", 0 different" ]] }
 example() { program examples/orders.ts && { diff -q examples/orders.blood out/orders/main.blood > /dev/null || { echo "examples/orders.blood is out of date: copy out/orders/main.blood over it"; return 1 } } }
 jobs_=(types text example "program examples/values.ts" "program examples/perf.ts" "program test/programs/numbers.ts" "program test/programs/effects.ts" "program test/programs/files.ts" "program test/programs/concurrency.ts" "bun test/refused.ts" "bun test/prove.ts" "bun test/gaps.ts")
-for p in examples/*.ts test/programs/{pure,effects,concurrency,sharing,library,files}.ts; do jobs_+=("bun test/compare.ts $p"); done
+for p in examples/*.ts test/programs/{pure,effects,concurrency,sharing,library,files,types}.ts; do jobs_+=("bun test/compare.ts $p"); done
 for e in library/*/*/*.ts; do jobs_+=("bun src/cli.ts prove --brief $e"); done
 for s in $(seq 1 ${1:-5}); do jobs_+=("bun test/fuzz.ts --seed $s" "bun test/fuzz_sharing.ts --seed $s"); done
 # PART=1/4 runs every fourth job, starting with the first
