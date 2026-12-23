@@ -1,5 +1,6 @@
 /// Reads `Kind` from JSON. Every other type of the model derives this, but Blood 0.0.19 can't build it
-/// for an enum of this size. The fields come in the order of the model.
+/// for an enum of this size. Later versions can, so this file goes with the next release. The fields come
+/// in the order of the model.
 namespace core
 
 impl std.Json for Kind {

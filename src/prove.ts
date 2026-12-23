@@ -24,7 +24,9 @@ export const prove = async (file: string, out: string): Promise<Proof> => {
   const at = entryOf(file)
   if (!at) return { key: file, ok: false, lines: ["An entry is a file like library/js/Array/at.ts or library/effect/Effect/mapError.ts."] }
   if (!fs.existsSync(file)) return { key: at.key, ok: false, lines: [`${file} does not exist`] }
-  const r = await compare(path.resolve(file), out, { library: at.root }), lines: string[] = [], bad: string[] = [...foreign(path.resolve(file), at.key)]
+  // entries for different types share their names, and may be proven at the same time
+  const dir = path.join(out, path.dirname(at.key))
+  const r = await compare(path.resolve(file), dir, { library: at.root }), lines: string[] = [], bad: string[] = [...foreign(path.resolve(file), at.key)]
   if (r.error) bad.push(r.error)
   for (const [n, why] of r.skipped) bad.push(`${n} could not be compared, ${why}`)
   for (const x of r.rows) {
@@ -35,7 +37,7 @@ export const prove = async (file: string, out: string): Promise<Proof> => {
   // a caller may have fractions where the proof got by with integers
   const numbers = new Set(r.rows.filter((x) => x.numbers).map((x) => x.name))
   if (bad.length === 0 && numbers.size > 0) {
-    const f = await compare(path.resolve(file), out, { library: at.root, floats: true })
+    const f = await compare(path.resolve(file), dir, { library: at.root, floats: true })
     if (f.error) bad.push(`With fractions: ${f.error}`)
     for (const [n, why] of f.skipped) lines.push(`${n} is refused for fractions, ${why}`)
     for (const x of f.rows) {
