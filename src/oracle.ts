@@ -42,7 +42,7 @@ if (import.meta.main) {
       if (!m.effect) return done("value", raw) // an Option counts as an effect too, so the type decides
       void Effect.runPromiseExit((raw as Effect.Effect<unknown, unknown>).pipe(Effect.provide(layer))).then((exit) => {
         if (Exit.isSuccess(exit)) return done("value", exit.value)
-        const f = Cause.failureOption(exit.cause)
+        const f = Cause.findErrorOption(exit.cause)
         return Option.isSome(f) ? done("error", f.value) : send({ kind: "defect" })
       })
     } catch { send({ kind: "defect" }) }

@@ -1,10 +1,10 @@
 import { Console, Context, Data, Effect, Exit, Layer, Option, pipe, Ref, Schedule } from "effect"
 
 class Flaky extends Data.TaggedError("Flaky")<{ readonly attempt: number }> {}
-class Config extends Context.Tag("Config")<Config, {
+class Config extends Context.Service<Config, {
   readonly limit: () => Effect.Effect<number>
   readonly name: (id: number) => Effect.Effect<string>
-}>() {}
+}>()("Config") {}
 const ConfigLive = Layer.succeed(Config, {
   limit: () => Effect.succeed(3),
   name: (id) => Effect.succeed(`user-${id}`)

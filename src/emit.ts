@@ -217,7 +217,7 @@ export class Emitter extends Converter {
       if (opt && opt.some === (op === S.AmpersandAmpersandToken)) return this.nested(() => {
         const v = this.bindSome(opt.of)
         const rest = this.bool(x.right)
-        return opt.some ? `${this.val(opt.of)} is .Some(${v}) && ${this.group(rest)}` : `match ${this.val(opt.of)} { .Some(${v}) => ${rest}, .None => true }`
+        return opt.some ? `${this.subject(opt.of)} is .Some(${v}) && ${this.group(rest)}` : `match ${this.subject(opt.of)} { .Some(${v}) => ${rest}, .None => true }`
       })
       return `${this.group(this.bool(x.left))} ${o} ${this.group(this.bool(x.right))}`
     }
@@ -258,17 +258,21 @@ export class Emitter extends Converter {
     if (ts.isBinaryExpression(x) && this.lib(strip(x.right)) === "undefined" && this.optional(this.t(x.left))) return { of: x.left, some: x.operatorToken.kind === S.ExclamationEqualsEqualsToken }
     return undefined
   }
+  /** An option that is looked at. Nothing around it gives `.Some(1)` a type, so it is spelled out. */
+  protected subject(e: ts.Expression): string {
+    const v = this.val(e)
+    return v.startsWith(".") ? `${this.ty(this.t(e), this.slot(e), e)}${v}` : v
+  }
   protected bindSome(of: ts.Expression): string {
     const x = strip(of)
     const v = this.fresh(ts.isIdentifier(x) ? `${x.text}Value` : ts.isPropertyAccessExpression(x) ? x.name.text : "some")
-    this.bound.set(`${x.getText()}.value`, v)
-    if (this.optional(this.checker.getDeclaredTypeOfSymbol(this.sym(x) ?? this.checker.getSymbolAtLocation(of)!)) || this.kind(this.t(of)) !== "Option") this.bound.set(x.getText(), v)
+    if (this.isPlace(x)) this.bound.set(this.kind(this.t(of)) === "Option" ? `${x.getText()}.value` : x.getText(), v)
     return v
   }
   choose(c: ts.Expression, yes: () => string, no: () => string): string {
     const opt = this.optionTest(c)
     if (opt) {
-      const on = this.val(opt.of)
+      const on = this.subject(opt.of)
       return this.nested(() => { const v = this.nested(() => { const v = this.bindSome(opt.of); return [v, opt.some ? yes() : no()] as const }); return `match ${on} { .Some(${v[0]}) => ${v[1]}, .None => ${opt.some ? no() : yes()} }` })
     }
     return this.nested(() => `if ${this.bool(c)} { ${yes()} } else { ${no()} }`)
@@ -485,7 +489,7 @@ export class Emitter extends Converter {
     const p = this.piped
     const f = l.slice(7)
     this.piped = undefined
-    const self = (): string => p ? this.pipe(p.e, p.rest, (e) => this.val(e)) : this.val(args[0]!)
+    const self = (): string => p ? this.pipe(p.e, p.rest, (e) => this.subject(e)) : this.subject(args[0]!)
     const rest = p ? args : args.slice(1)
     const st = p ? undefined : args[0]
     // in a pipe the step is a function, and its result is what counts

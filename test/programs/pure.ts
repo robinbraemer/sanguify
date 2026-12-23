@@ -52,6 +52,7 @@ const addBirthday = (us: Array<User>, name: string): number => {
 }
 const older = (u: User, by: number): User => ({ ...u, age: u.age + by })
 const doubled = (o: Option.Option<number>): number => Option.getOrElse(Option.map(o, (x) => x * 2), () => -1)
+const wrapped = (n: number): number => Option.isSome(Option.some(n)) ? Option.getOrElse(Option.some(n + 1), () => 0) : 0
 const steps = (n: number): number => {
   let x = n
   let count = 0

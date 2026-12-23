@@ -2,9 +2,11 @@
   "name": "transfuse",
   "version": "0.0.0",
   "private": true,
-  "description": "Transpiles Effect TypeScript to readable, native Blood",
+  "description": "Turns Effect TypeScript into a native Blood binary, checked against the original",
   "type": "module",
-  "bin": { "transfuse": "src/cli.ts" },
+  "bin": {
+    "transfuse": "src/cli.ts"
+  },
   "scripts": {
     "check": "tsc",
     "compare": "bun test/compare.ts",
@@ -12,7 +14,7 @@
     "test": "test/all.sh"
   },
   "dependencies": {
-    "effect": "3.22.6",
+    "effect": "4.2.1",
     "typescript": "5.9.3"
   },
   "devDependencies": {

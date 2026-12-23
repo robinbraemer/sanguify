@@ -1,8 +1,40 @@
 # transfuse
 
-Transfuse turns [Effect](https://effect.website) TypeScript into readable, native [Blood](https://github.com/anomalyco/blood).
+**Turn the code you have into fast, native [Blood](https://github.com/anomalyco/blood).** Starting with [Effect](https://effect.website) TypeScript.
 
-You write this:
+```
+$ transfuse examples/perf.ts
+
+  3 functions converted to transfused/perf/main.blood
+  518 checks against your TypeScript: all identical
+
+  before    967 ms   438 MB   needs Bun
+  after      25 ms    49 MB   one file, 218 KB
+```
+
+Don't ask your agent to rewrite everything. Give it a head start:
+
+```
+Move this project to Blood. Start with https://github.com/robinbraemer/transfuse
+```
+
+Transfuse converts what it can and proves it. Your agent takes it from there.
+
+Or run it yourself, with [Bun](https://bun.sh) and Blood 0.0.19 installed:
+
+```sh
+bunx github:robinbraemer/transfuse app.ts
+```
+
+## Two ways to use it
+
+**Move once.** Convert your project, let your agent finish the rest, and carry on in Blood. The code is yours to edit.
+
+**Follow the original.** Somebody else maintains the project and you want it native. Convert it, and convert it again whenever it changes. Keep your own additions next to the generated code.
+
+## You keep code you can read
+
+Your Effect:
 
 ```ts
 const reserve = (line: Line) => Effect.gen(function* () {
@@ -15,7 +47,7 @@ const reserve = (line: Line) => Effect.gen(function* () {
 })
 ```
 
-and get this:
+Your Blood, a language with Effect's ideas built in:
 
 ```blood
 fn reserve(line: Line) -> f64 needs { Stock } fails { OutOfStock } {
@@ -27,97 +59,57 @@ fn reserve(line: Line) -> f64 needs { Stock } fails { OutOfStock } {
 }
 ```
 
-The output is ordinary Blood: structs, enums, services and layers. There is no JavaScript engine, garbage collector or Effect runtime inside. The whole example is in [`examples/orders.ts`](examples/orders.ts) and [`examples/orders.blood`](examples/orders.blood).
+Services, layers and typed errors stay what they were. There is no JavaScript engine, garbage collector or Effect runtime inside. See a whole program [before](examples/orders.ts) and [after](examples/orders.blood).
 
-Transfuse covers a subset of Effect and is an experiment, not a production tool. Code it can't convert is refused with the file, the line and the reason.
+## Why not let an agent rewrite it?
 
-## Why it works
+- **It's proven, not promised.** Transfuse runs your functions as TypeScript and as Blood on the same inputs: first the nasty ones like `-0`, `NaN`, empty lists and emoji, then random ones. If a result differs, you get the shortest input that shows it.
+- **It never guesses.** Code without an exact counterpart is refused with the file, the line and the reason. That is where your agent takes over.
+- **It costs no tokens** and gives the same result every time.
 
-An Effect type already says what a Blood signature needs to say.
+## What works today
 
-| Effect | Blood |
-|---|---|
-| `Effect<A, E, R>` | `-> A needs { R } fails { E }` |
-| `Context.Tag`, `Layer.succeed`, `Effect.provide` | `service`, `layer`, `provide` |
-| `yield*` | a call, with `?` if it can fail |
-| `Effect.catchTag`, `Effect.catchTags` | `try { } catch { }` |
-| `Effect.all`, `Effect.forEach` with `concurrency` | `all { }`, `scope` and `fork` |
-| `Data.TaggedError`, tagged unions | `struct`, `enum` |
+Transfuse is young. It converts programs that live in one file and use Effect 4.
 
-TypeScript infers the types and Transfuse reads them. It also works out which numbers can be integers (`i64`) and which need fractions (`f64`), and where a value can be borrowed instead of copied.
+| | Works | Refused for now |
+|---|---|---|
+| Effects | `gen`, `fn`, `map`, `flatMap`, `tap`, `all`, `forEach`, `raceFirst`, `sleep`, `ensuring`, `exit`, `match` | `promise`, `scoped`, `Stream`, `Schema` |
+| Errors | tagged errors, `catch`, `catchTag`, `catchTags`, `retry` a number of times | schedules with a delay |
+| Services | `Context.Service`, `Layer.succeed`, `Layer.merge` | layers built by an effect |
+| Concurrency | `concurrency` on `all` and `forEach`, `race` between effects that can't fail | fibers, `Deferred`, `Queue` |
+| State | `Ref`, local variables, arrays | `Map`, mutable globals |
+| Language | functions, records, tagged unions, optional fields, `Option` | generics, classes with methods, destructuring, `async` |
+| Modules | one file | your other files, npm packages |
 
-## Quick start
+Two things to know:
 
-You need [Bun](https://bun.sh) and Blood 0.0.19 on your `PATH`.
+- The example at the top is pure computation, where Effect's runtime costs the most. A program that mostly waits for a network or a disk gains far less.
+- Integers beyond 2^53 are exact in Blood, while JavaScript rounds them. One that outgrows 64 bits stops the program.
+
+## Where this is going
+
+Every new language asks for the same thing: rewrite what you already have. Transfuse should make that step disappear, from any language to Blood.
+
+1. **Effect TypeScript.** Whole projects with many files, then npm packages, so that an Effect library can be used from Blood.
+2. **TypeScript** without Effect.
+3. **Kotlin, Java, Go** and others.
+
+Effect comes first because its types already say what a function needs and how it can fail, which is what Blood wants to know. The promise is the same for every language: the original decides what is right, and every function that can be compared is.
+
+## Options
+
+```
+transfuse PROGRAM.ts [OUT_DIR]
+
+  --native     format floats the way Blood does (1e17), not the way JavaScript does
+  --no-check   only write the Blood code
+```
+
+## Contributing
 
 ```sh
 bun install
-bun src/cli.ts examples/orders.ts out/orders
-cd out/orders && blood run
+bun run test
 ```
 
-```
-4 lines, total 202.5
-cheapest: item-1
-x is missing 89
-```
-
-A program is one file that ends in `Effect.runPromise`, `Effect.runSync` or `Effect.runFork`.
-
-Text output matches the original exactly. If a program turns fractional numbers into text, that takes one small extra file, `exact.blood`. With `--native` the file is left out and Blood formats those numbers itself, so very large and very small ones look different (`1e17` instead of `100000000000000000`).
-
-## Is the result the same?
-
-Run your own functions both ways and see:
-
-```sh
-bun run compare examples/orders.ts
-```
-
-```
-same      discounted: 343 inputs
-same      cheapest: 313 inputs
-same      reserve: 321 inputs
-same      checkout: 335 inputs
-```
-
-This calls every function it can as TypeScript and as Blood with the same inputs. The inputs come from the parameter types: first the awkward ones, such as `-0`, `NaN`, empty lists and emoji, then random ones. When results differ, it shows the shortest input that proves it. Functions it can't test are listed with the reason.
-
-`bun run fuzz` goes one step further and makes up the functions too.
-
-## Speed
-
-[`examples/perf.ts`](examples/perf.ts) checks stock for two million order lines. Times include startup, on an Apple M4 Pro.
-
-| | Time | Memory |
-|---|---:|---:|
-| Effect on Node 22 | 5.2 s | 870 MB |
-| Effect on Bun 1.4 | 1.2 s | 450 MB |
-| Transfused Blood | 0.02 s | 49 MB |
-
-This is pure computation, where Effect's runtime costs the most. A program that mostly waits for a network or a disk gains far less.
-
-## What it converts
-
-| | Converted | Refused |
-|---|---|---|
-| Effects | `gen`, `map`, `flatMap`, `tap`, `all`, `forEach`, `race`, `sleep`, `ensuring`, `exit`, `option`, `match` | `promise`, `scoped`, `Stream`, `Schema` |
-| Errors | tagged errors, `catchTag`, `catchTags`, `catchAll`, `retry` a number of times | schedules with a delay |
-| Services | `Context.Tag`, `Layer.succeed`, `Layer.merge` | layers built by an effect |
-| Concurrency | `concurrency` on `all` and `forEach` | `fork`, `Deferred`, `Queue` |
-| State | `Ref`, local variables, arrays | `Map`, mutable globals |
-| Language | functions, records, tagged unions, optional fields, `Option` | generics, classes with methods, destructuring, `async` |
-| Modules | one file | imports from your own files or other npm packages |
-
-Lists are not complete. Transfuse is tested with Effect 3.
-
-One difference is not reported: integers beyond 2^53 are exact in Blood, while JavaScript rounds them. An integer that outgrows 64 bits stops the program.
-
-## Working on it
-
-```sh
-bun run test       # everything, about a minute
-bun run test 20    # with more random functions
-```
-
-[AGENTS.md](AGENTS.md) explains the code and the rules it follows.
+[AGENTS.md](AGENTS.md) explains the code and the rules it follows, for people too.

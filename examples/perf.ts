@@ -3,9 +3,9 @@ import { Console, Context, Data, Effect, Layer } from "effect"
 class TooMany extends Data.TaggedError("TooMany")<{ readonly by: number }> {}
 interface Line { readonly id: number; readonly price: number; readonly quantity: number }
 
-class Stock extends Context.Tag("Stock")<Stock, {
+class Stock extends Context.Service<Stock, {
   readonly available: (id: number) => Effect.Effect<number>
-}>() {}
+}>()("Stock") {}
 const StockLive = Layer.succeed(Stock, {
   available: (id) => Effect.succeed((id * 7919) % 100)
 })

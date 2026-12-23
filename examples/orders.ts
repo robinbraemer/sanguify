@@ -9,9 +9,9 @@ type Discount =
 class OutOfStock extends Data.TaggedError("OutOfStock")<{ readonly sku: string; readonly missing: number }> {}
 class EmptyOrder extends Data.TaggedError("EmptyOrder")<{}> {}
 
-class Stock extends Context.Tag("Stock")<Stock, {
+class Stock extends Context.Service<Stock, {
   readonly available: (sku: string) => Effect.Effect<number>
-}>() {}
+}>()("Stock") {}
 
 const StockLive = Layer.succeed(Stock, {
   available: (sku) => Effect.succeed(sku.length * 10)

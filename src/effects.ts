@@ -8,6 +8,11 @@ const S = ts.SyntaxKind
 const pad = (s: string): string => s.split("\n").map((l) => l && "    " + l).join("\n")
 const strip = (e: ts.Expression): ts.Expression => ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isNonNullExpression(e) ? strip(e.expression) : e
 type Self = () => string
+/** Combinators that take an effect, with the arguments understood besides it. More would be options, which are refused. */
+const ARITY: Record<string, number> = {
+  map: 1, flatMap: 1, andThen: 1, tap: 1, as: 1, asVoid: 0, catchTag: 2, catchTags: 1, catch: 1, orElseSucceed: 1, exit: 0, option: 0,
+  ensuring: 1, retry: 1, repeat: 1, provide: 1, delay: 1, match: 1, zip: 1, race: 1, raceFirst: 1
+}
 
 export class EffectConverter extends Emitter {
   // ---------------------------------------------------------------- running effects
@@ -50,7 +55,7 @@ export class EffectConverter extends Emitter {
     if (cl) {
       const [mod, f] = cl.split(".") as [string, string]
       const a = [...x.arguments]
-      const first = a[0] && mod === "Effect" && this.dual.has(f) && this.isEffect(a[0]) && !(["zip", "race"].includes(f) && a.length < 2)
+      const first = a[0] && mod === "Effect" && this.dual.has(f) && this.isEffect(a[0]) && !(["zip", "race", "raceFirst"].includes(f) && a.length < 2)
       return first ? this.combine(f, () => this.run(a[0]!), a[0]!, a.slice(1), x) : this.make(mod, f, a, x)
     }
     if (ts.isPropertyAccessExpression(x.expression)) {
@@ -63,8 +68,8 @@ export class EffectConverter extends Emitter {
       return this.no(x, `effect from .${m}()`)
     }
     if (ts.isIdentifier(x.expression)) {
-      const d = this.checker.getResolvedSignature(x)?.declaration
-      if (d && this.inFiles(d)) return `${this.need(d)}(${this.args(d as ts.SignatureDeclaration, x.arguments).join(", ")})${this.q(x)}`
+      const d = this.callee(x)
+      if (d) return `${this.need(d)}(${this.args(d, x.arguments).join(", ")})${this.q(x)}`
     }
     return this.no(x, "effect from a computed function")
   }
@@ -91,7 +96,7 @@ export class EffectConverter extends Emitter {
     const before = rest.length === 0 ? this.t(self) : this.steps.get(f)?.before ?? this.no(f, "pipe type")
     return this.combine(l.slice(7), () => this.runPipe(self, rest), { t: before, node: rest.length === 0 ? self : undefined }, ts.isCallExpression(f) ? [...f.arguments] : [], f)
   }
-  private readonly dual = new Set("map flatMap andThen tap as asVoid catchTag catchTags catchAll catch orElseSucceed exit option ensuring retry repeat provide provideService delay match matchEffect zip zipRight zipLeft scoped".split(" "))
+  private readonly dual = new Set(Object.keys(ARITY))
 
   private make(mod: string, f: string, a: ts.Expression[], x: ts.CallExpression): string {
     const w = this.value(x)
@@ -126,17 +131,23 @@ export class EffectConverter extends Emitter {
       case "forEach": return this.forEach(a, x)
       case "all": {
         const xs = strip(a[0]!)
+        this.only(a[1], "concurrency")
         const conc = this.concurrency(a[1])
-        if (this.option_(a[1], "mode") || !ts.isArrayLiteralExpression(xs) || xs.elements.some(ts.isSpreadElement) || xs.elements.length < 2) return this.no(x, "Effect.all of a computed collection")
+        if (!ts.isArrayLiteralExpression(xs) || xs.elements.some(ts.isSpreadElement) || xs.elements.length < 2) return this.no(x, "Effect.all of a computed collection")
         const run = xs.elements.map((e) => this.nested(() => this.run(e)))
         if (conc) this.use("std.tasks.Tasks")
         const all = conc ? `all { ${run.join(", ")} }` : `(${run.join(", ")})`
         if (this.checker.isTupleType(w.t)) return all
         return this.nested(() => { const v = xs.elements.map((_, i) => this.fresh(`r${i}`)); return `{\n    let (${v.join(", ")}) = ${all}\n    [${v.join(", ")}]\n}` })
       }
-      case "race": this.use("std.tasks.Tasks"); return `race { ${a.map((e) => this.nested(() => this.run(e))).join(", ")} }`
     }
     return this.no(x, `Effect.${f}`)
+  }
+  private only(o: ts.Expression | undefined, ...names: string[]): void {
+    const x = o && strip(o)
+    if (!x) return
+    if (!ts.isObjectLiteralExpression(x)) return this.no(x, "computed options")
+    for (const p of x.properties) if (!p.name || !names.includes(p.name.getText()) || !ts.isPropertyAssignment(p)) return this.no(p, `option ${p.name?.getText() ?? "spread"}`)
   }
   private option_(o: ts.Expression | undefined, name: string): ts.Expression | undefined {
     const x = o && strip(o)
@@ -160,7 +171,10 @@ export class EffectConverter extends Emitter {
     return this.isNum(x) ? this.num(x, false) : this.no(e, "duration")
   }
   private forEach(a: ts.Expression[], x: ts.CallExpression): string {
-    const conc = this.concurrency(a[2]), w = this.value(x), discard = this.option_(a[2], "discard") !== undefined
+    this.only(a[2], "concurrency", "discard")
+    const d = this.option_(a[2], "discard"), discard = d?.kind === S.TrueKeyword
+    if (d && !discard && d.kind !== S.FalseKeyword) return this.no(d, "computed discard")
+    const conc = this.concurrency(a[2]), w = this.value(x)
     if (this.kind(this.t(a[0]!)) !== "Array") return this.no(x, "Effect.forEach over a non-array")
     return this.nested(() => {
       const xs = this.val(a[0]!), f = strip(a[1]!)
@@ -234,6 +248,8 @@ export class EffectConverter extends Emitter {
 
   private combine(f: string, self: Self, from: ts.Expression | { t: ts.Type; node: ts.Expression | undefined }, a: ts.Expression[], at: ts.Expression): string {
     const st = "node" in from ? (from as { t: ts.Type }).t : this.t(from as ts.Expression)
+    if (!(f in ARITY)) return this.no(at, `Effect.${f}`)
+    if (a.length > ARITY[f]!) return this.no(at, `Effect.${f} with options`)
     const [A, E] = this.effectArgs(st) as [ts.Type, ts.Type, ts.Type]
     if (!A || !E) return this.no(at, "effect type")
     const errors = E.flags & ts.TypeFlags.Never ? [] : E.isUnion() ? E.types : [E]
@@ -262,7 +278,6 @@ export class EffectConverter extends Emitter {
         if (!ts.isArrowFunction(g)) return this.no(g, "andThen with a plain value")
         return bind(g, (e) => this.isEffect(e) ? this.run(e) : own(e))
       }
-      case "zipRight": return block(unit ? self() : `let _ = ${self()}`, this.run(a[0]!))
       case "tap": return this.nested(() => {
         const g = strip(a[0]!)
         if (this.isEffect(g)) { const v = this.fresh("value"); return block(keep(v), this.run(g), v) }
@@ -272,9 +287,16 @@ export class EffectConverter extends Emitter {
       })
       case "as": return block(unit ? self() : `let _ = ${self()}`, own(a[0]!))
       case "asVoid": return unit ? self() : block(`let _ = ${self()}`, "()")
-      case "zip": return this.concurrency(a[1]) ? this.no(at, "concurrent zip") : `(${self()}, ${this.run(a[0]!)})`
+      case "zip": return `(${self()}, ${this.run(a[0]!)})`
+      case "race": case "raceFirst": {
+        const other = this.effectArgs(this.t(a[0]!))[1]
+        // Effect reports the error that came first in time, Blood the one that comes first in the code
+        if (f === "race" && (errors.length || !other || !(other.flags & ts.TypeFlags.Never))) return this.no(at, "Effect.race with an effect that can fail")
+        this.use("std.tasks.Tasks")
+        const arm = (s: string) => s.startsWith("fail ") ? `{ ${s} }` : s
+        return `race { ${arm(this.nested(self))}, ${arm(this.nested(() => this.run(a[0]!)))} }`
+      }
       case "ensuring": return block(`defer { ${this.nested(() => this.run(a[0]!))} }`, self())
-      case "scoped": return this.no(at, "Effect.scoped")
       case "exit": return errors.length === 0 ? `.Ok(${self()})` : errors.length > 1 ? this.no(at, "exit with several error types") : attempt(`.Ok(${self()})`, [this.whole(errors[0]!, at, (e) => `.Err(${e})`)])
       case "option": return errors.length === 0 ? `.Some(${self()})` : attempt(`.Some(${self()})`, ["_ => .None"])
       case "orElseSucceed": return errors.length === 0 ? self() : attempt(self(), [`_ => ${this.inline(a[0]!, [], own)}`])
@@ -293,21 +315,19 @@ export class EffectConverter extends Emitter {
         const arms = o.properties.map((p) => ts.isPropertyAssignment(p) ? this.arm(err(p.name.getText()), p.initializer, at, (e) => this.run(e)) : this.no(p, "handler"))
         return attempt(self(), arms, arms.length < errors.length ? "_ => ?" : "")
       }
-      case "catchAll": case "catch": {
+      case "catch": {
         if (errors.length === 0) return self()
         const g = strip(a[0]!)
         if (ts.isArrowFunction(g) && g.parameters.length === 0) return attempt(self(), [`_ => ${this.inline(g, [], (e) => this.run(e))}`])
-        return errors.length > 1 ? this.no(at, "catchAll over several error types") : attempt(self(), [this.arm(errors[0]!, g, at, (e) => this.run(e))])
+        return errors.length > 1 ? this.no(at, "Effect.catch over several error types") : attempt(self(), [this.arm(errors[0]!, g, at, (e) => this.run(e))])
       }
-      case "match": case "matchEffect": {
-        const ok = this.option_(a[0], "onSuccess"), bad = this.option_(a[0], "onFailure"), body = f === "match" ? own : (e: ts.Expression) => this.run(e)
+      case "match": {
+        const ok = this.option_(a[0], "onSuccess"), bad = this.option_(a[0], "onFailure")
         if (!ok || !bad || errors.length !== 1) return this.no(at, `Effect.${f} here`)
-        // errors raised by onSuccess must not reach onFailure
-        if (f === "matchEffect") return this.no(at, "Effect.matchEffect")
-        return attempt(bind(ok, body), [this.arm(errors[0]!, bad, at, body)])
+        return attempt(bind(ok, own), [this.arm(errors[0]!, bad, at, own)])
       }
       case "retry": case "repeat": {
-        const n = a[0] && !this.isEffect(a[0]) ? this.times(a[0]) : this.no(at, `Effect.${f}`)
+        const n = this.times(a[0]!, f === "retry")
         if (f === "repeat") return this.nested(() => { const i = this.fresh("i"), v = this.fresh("last"); return block(`${unit ? "" : `let ${v} = `}${self()}`, `for ${i} in 0..${n} { ${unit ? "" : `${v} = `}${self()} }`, unit ? "" : v) })
         if (errors.length === 0) return self()
         return this.nested(() => { const l = this.fresh("left"); return `loop (${l}: i64 = ${n}) {\n${pad(attempt(`break ${self()}`, [`${this.errorNames(E, at).map((n) => `${n} { .. }`).join(" | ")} if ${l} > 0 => { continue(${l} - 1) }`], "_ => ?"))}\n}` })
@@ -332,9 +352,10 @@ export class EffectConverter extends Emitter {
     const s = fs.length ? `${n} { ${fs.join(", ")} }` : `${n} {}`
     return `${fs.length ? s : `${n} { .. }`} => ${f(s)}`
   }
-  private times(e: ts.Expression): string {
+  /** Repeating with a schedule gives the schedule's output instead of the effect's, so only retry takes one. */
+  private times(e: ts.Expression, schedule: boolean): string {
     const x = strip(e)
-    if (this.libCall(x, "Schedule.recurs")) return this.num((x as ts.CallExpression).arguments[0]!, false)
+    if (schedule && this.libCall(x, "Schedule.recurs")) return this.num((x as ts.CallExpression).arguments[0]!, false)
     if (!ts.isObjectLiteralExpression(x) || x.properties.length !== 1) return this.no(x, "schedule")
     return this.num(this.option_(x, "times") ?? this.no(x, "schedule"), false)
   }
@@ -347,7 +368,8 @@ export class EffectConverter extends Emitter {
     const h = d.heritageClauses?.[0]?.types[0]?.expression
     let args: ts.NodeArray<ts.TypeNode> | undefined
     for (let c: ts.Expression | undefined = h; c && ts.isCallExpression(c); c = c.expression) args ??= c.typeArguments
-    const tag = h && /^Context\.(Tag|Service)\(|^Context\.Service</.test(h.getText())
+    const make = h && ts.isCallExpression(h) ? h.expression : undefined
+    const tag = !!make && !!this.libCall(make, "Context.Service") && (h as ts.CallExpression).arguments.length === 1
     if (!tag || !args?.[1]) return this.no(d, `service ${name}`)
     const shape = this.checker.getTypeFromTypeNode(args[1])
     this.types.set(name, "")
@@ -371,6 +393,7 @@ export class EffectConverter extends Emitter {
   private result(t: ts.Type, key: string, at: ts.Node) {
     if (this.kind(t) !== "Effect") return { ret: this.ty(t, key, at), row: { fails: [], needs: [] } }
     const [A, E, R] = this.effectArgs(t) as [ts.Type, ts.Type, ts.Type]
+    if (A.flags & ts.TypeFlags.Never) return this.no(at, "function whose effect never succeeds")
     const rs = R.flags & ts.TypeFlags.Never ? [] : R.isUnion() ? R.types : [R]
     const needs = rs.map((r) => {
       const d = r.symbol?.valueDeclaration ?? r.symbol?.declarations?.[0]
@@ -384,7 +407,7 @@ export class EffectConverter extends Emitter {
     const d = ts.isIdentifier(x) ? this.sym(x)?.valueDeclaration : undefined
     if (d && ts.isVariableDeclaration(d) && this.inFiles(d) && d.initializer) {
       const i = strip(d.initializer)
-      return this.libCall(i, "Layer.succeed") ? [this.need(d)] : this.layers(i)
+      return this.layerParts(i) ? [this.need(d)] : this.layers(i)
     }
     return this.no(e, "computed layer")
   }
@@ -394,21 +417,21 @@ export class EffectConverter extends Emitter {
   /** Emits the function, constant or layer behind a declaration once and returns its Blood name. */
   override need(at: ts.Node): string {
     let d = at
-    if (ts.isArrowFunction(d) || ts.isFunctionExpression(d)) { let p: ts.Node = d.parent; while (ts.isParenthesizedExpression(p)) p = p.parent; d = p }
+    if (ts.isArrowFunction(d) || ts.isFunctionExpression(d)) { let p: ts.Node = d.parent; while (ts.isParenthesizedExpression(p) || (ts.isCallExpression(p) && this.effectFn(p) === d)) p = p.parent; d = p }
     const old = this.fns.get(d)
     if (old instanceof Unsupported) throw old
     if (old) { this.cur?.calls.add(old.name); return old.name }
     const init = ts.isVariableDeclaration(d) && d.initializer ? strip(d.initializer) : undefined
     if (!ts.isFunctionDeclaration(d) && !init) return this.no(at, "function value")
     const id = (d as ts.VariableDeclaration).name as ts.Identifier
-    const layer = init && this.libCall(init, "Layer.succeed")
+    const layer = init && this.layerParts(init)
     const used = new Set([...this.fns.values()].map((f) => f instanceof Unsupported ? "" : f.name))
     let name = layer ? id.text : snake(id.text)
     while (used.has(name) || name === "main") name += "_"
     this.cur?.calls.add(name)
     const f: Fn = { name, head: `fn ${name}(`, ret: "()", row: { fails: [], needs: [] }, body: "", extras: new Set(), calls: new Set() }
     this.fns.set(d, f)
-    this.enter(f, () => { if (layer) this.layer(f, init as ts.CallExpression); else this.fn(f, ts.isFunctionDeclaration(d) ? d : init!) }, d)
+    this.enter(f, () => { if (layer) this.layer(f, init!, layer); else this.fn(f, ts.isFunctionDeclaration(d) ? d : this.effectFn(init) ?? init!, this.effectFn(init) && init) }, d)
     return name
   }
   protected enter(f: Fn, go: () => void, key: ts.Node): void {
@@ -416,7 +439,7 @@ export class EffectConverter extends Emitter {
     this.cur = f; this.bound = new Map(); this.aliases = new Map(); this.locals = new Set(); this.top = true; this.effects = new Map(); this.piped = undefined
     try { go() } catch (e) { if (e instanceof Unsupported) this.fns.set(key, e); throw e } finally { [this.cur, this.bound, this.aliases, this.locals, this.top, this.effects, this.piped] = saved as any }
   }
-  private fn(f: Fn, n: ts.Expression | ts.FunctionDeclaration): void {
+  private fn(f: Fn, n: ts.Expression | ts.FunctionDeclaration, wrapped?: ts.Expression): void {
     if (!ts.isArrowFunction(n) && !ts.isFunctionExpression(n) && !ts.isFunctionDeclaration(n)) {
       const r = this.result(this.t(n), this.slot(n) ?? "?", n)
       Object.assign(f, { ret: r.ret, row: r.row, head: `fn ${f.name}()` })
@@ -424,8 +447,10 @@ export class EffectConverter extends Emitter {
       return
     }
     if (n.typeParameters) return this.no(n, "generic function")
-    if (n.asteriskToken || n.modifiers?.some((m) => m.kind === S.AsyncKeyword)) return this.no(n, "async or generator function")
-    const r = this.result(this.checker.getSignatureFromDeclaration(n)!.getReturnType(), this.ret(n), n)
+    if ((n.asteriskToken && !wrapped) || n.modifiers?.some((m) => m.kind === S.AsyncKeyword)) return this.no(n, "async or generator function")
+    // with `Effect.fn` the effect type is on the wrapped function, not on the generator
+    const w = wrapped ? { t: this.t(wrapped).getCallSignatures()[0]!.getReturnType(), key: `${this.nums.id(n)}.fx` } : { t: this.checker.getSignatureFromDeclaration(n)!.getReturnType(), key: this.ret(n) }
+    const r = this.result(w.t, w.key, n)
     const ps = n.parameters.map((p) => {
       if (!ts.isIdentifier(p.name) || p.dotDotDotToken || p.initializer) return this.no(p, "parameter form")
       const v = this.fresh(p.name.text), t = this.t(p)
@@ -439,8 +464,8 @@ export class EffectConverter extends Emitter {
       return `${this.mode(p)} ${v}: ${this.ty(t, this.slot(p.name), p)}`.trim()
     })
     Object.assign(f, { ret: r.ret, row: r.row, head: `fn ${f.name}(${ps.join(", ")})` })
-    const w = { t: this.checker.getSignatureFromDeclaration(n)!.getReturnType(), key: this.ret(n) }
-    if (n.body && !ts.isBlock(n.body)) f.body = pad(this.isEffect(n.body) ? this.effectBody(n.body) : this.own(n.body, w))
+    if (wrapped) f.body = pad(this.stmts((n.body as ts.Block).statements, (e) => this.own(e, { t: this.effectArgs(w.t)[0]!, key: `${w.key}.0` })))
+    else if (n.body && !ts.isBlock(n.body)) f.body = pad(this.isEffect(n.body) ? this.effectBody(n.body) : this.own(n.body, w))
     else f.body = pad(this.stmts((n.body as ts.Block).statements, (e) => this.kind(w.t) === "Effect" ? this.run(e) : this.own(e, w)))
   }
   /** The outermost `Effect.gen` shares the Blood function, so `return` can leave it early. */
@@ -448,11 +473,11 @@ export class EffectConverter extends Emitter {
     const g = this.isGen(e)
     return g ? this.stmts(g.body.statements, (r) => this.own(r, this.value(e))) : this.run(e)
   }
-  private layer(f: Fn, x: ts.CallExpression): void {
+  private layer(f: Fn, x: ts.Expression, parts: { tag: ts.Expression; impl: ts.Expression }): void {
     f.kind = "layer"
-    const tag = strip(x.arguments[0]!), impl = x.arguments[1] && strip(x.arguments[1])
+    const tag = strip(parts.tag), impl = strip(parts.impl)
     const d = this.sym(tag)?.valueDeclaration
-    if (!d || !ts.isClassDeclaration(d) || !impl || !ts.isObjectLiteralExpression(impl)) return this.no(x, "layer form")
+    if (!d || !ts.isClassDeclaration(d) || !ts.isObjectLiteralExpression(impl)) return this.no(x, "layer form")
     f.head = `pub layer ${f.name}: ${this.service(d)}`
     f.body = impl.properties.map((p) => {
       const m = ts.isPropertyAssignment(p) ? strip(p.initializer) : undefined
@@ -483,7 +508,7 @@ export class EffectConverter extends Emitter {
         const opt = this.optionTest(s.expression)
         if (opt && !opt.some && this.top && !s.elseStatement) {
           const body = this.scoped(() => this.stmt(s.thenStatement, end))
-          const on = this.val(opt.of), v = this.bindSome(opt.of)
+          const on = this.subject(opt.of), v = this.bindSome(opt.of)
           out.push(`let .Some(${v}) = ${on}${this.isCopy(this.t(opt.of)) ? "" : ".clone()"} else {\n${pad(body)}\n}`)
           continue
         }
@@ -516,7 +541,7 @@ export class EffectConverter extends Emitter {
   private branch(c: ts.Expression, yes: () => string, no: () => string): string {
     const opt = this.optionTest(c)
     if (opt) {
-      const on = this.val(opt.of)
+      const on = this.subject(opt.of)
       const [v, some] = this.scoped(() => { const v = this.bindSome(opt.of); return [v, opt.some ? yes() : no()] })
       const none = this.scoped(opt.some ? no : yes)
       return `if ${on} is .Some(${some.includes(v) ? v : "_"}) {\n${pad(some)}\n} else {\n${pad(none)}\n}`
@@ -536,7 +561,7 @@ export class EffectConverter extends Emitter {
       const yes = () => this.stmt(this.asBlock(s.thenStatement), end)
       if (s.elseStatement) return this.branch(s.expression, yes, () => this.stmt(this.asBlock(s.elseStatement!), end))
       const opt = this.optionTest(s.expression)
-      if (opt?.some) { const on = this.val(opt.of); return this.scoped(() => { const v = this.bindSome(opt.of), b = yes(); return `if ${on} is .Some(${b.includes(v) ? v : "_"}) {\n${pad(b)}\n}` }) }
+      if (opt?.some) { const on = this.subject(opt.of); return this.scoped(() => { const v = this.bindSome(opt.of), b = yes(); return `if ${on} is .Some(${b.includes(v) ? v : "_"}) {\n${pad(b)}\n}` }) }
       return `if ${this.bool(s.expression)} {\n${pad(this.scoped(yes))}\n}`
     }
     if (ts.isForOfStatement(s) && ts.isVariableDeclarationList(s.initializer) && !s.awaitModifier) {
@@ -621,7 +646,7 @@ export class EffectConverter extends Emitter {
       this.effects.set(s, i)
       return ""
     }
-    if (i && (ts.isArrowFunction(i) || ts.isFunctionExpression(i))) return "" // emitted when called, if it captures nothing
+    if (i && (ts.isArrowFunction(i) || ts.isFunctionExpression(i) || this.effectFn(i))) return "" // emitted when called, if it captures nothing
     const key = this.slot(d.name)
     const w = { t: d.type ? this.checker.getTypeFromTypeNode(d.type) : this.checker.getTypeOfSymbolAtLocation(s, d), key }
     if (!i) return this.optional(w.t) ? `let ${this.fresh(d.name.text)}: ${this.ty(w.t, key, d)} = .None` : this.no(d, "uninitialised variable")

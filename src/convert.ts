@@ -79,6 +79,30 @@ export class Converter {
     return name === undefined ? l : l === name ? l : undefined
   }
 
+  /** `Layer.succeed(Tag, impl)`, `Layer.succeed(Tag)(impl)`, either with `Tag.of(impl)`. */
+  layerParts(n: ts.Expression): { tag: ts.Expression; impl: ts.Expression } | undefined {
+    if (!ts.isCallExpression(n)) return undefined
+    const args = this.libCall(n, "Layer.succeed") ? n.arguments : this.libCall(n.expression, "Layer.succeed") ? [...(n.expression as ts.CallExpression).arguments, ...n.arguments] : []
+    const [tag, impl] = args
+    if (args.length !== 2 || !tag || !impl) return undefined
+    const of = ts.isCallExpression(impl) && ts.isPropertyAccessExpression(impl.expression) && impl.expression.name.text === "of" && impl.expression.expression.getText() === tag.getText()
+    return { tag, impl: of ? (impl as ts.CallExpression).arguments[0]! : impl }
+  }
+  /** The generator behind `Effect.fn("name")(function* () {})` or `Effect.fn(function* () {})`. */
+  effectFn(n: ts.Node | undefined): ts.FunctionExpression | undefined {
+    if (!n || !ts.isCallExpression(n)) return undefined
+    const is = (x: ts.Node) => !!this.libCall(x, "Effect.fn") || !!this.libCall(x, "Effect.fnUntraced")
+    const g = n.arguments[0]
+    return (is(n) || is(n.expression)) && n.arguments.length === 1 && g && ts.isFunctionExpression(g) && g.asteriskToken ? g : undefined
+  }
+  /** What a call runs: the function in these files, seen through `Effect.fn`. */
+  callee(n: ts.CallExpression | ts.NewExpression): ts.SignatureDeclaration | undefined {
+    const d = this.checker.getResolvedSignature(n)?.declaration
+    if (d && this.inFiles(d) && !ts.isJSDocSignature(d)) return d
+    const v = ts.isIdentifier(n.expression) ? this.sym(n.expression)?.valueDeclaration : undefined
+    return v && ts.isVariableDeclaration(v) && this.inFiles(v) ? this.effectFn(v.initializer) : undefined
+  }
+
   // ---------------------------------------------------------------- number flow
 
   slot(n: ts.Expression): string | undefined {
@@ -158,6 +182,12 @@ export class Converter {
       const s = n.name && this.sym(n.name)
       if (s) for (const q of [".r", ...n.parameters.map((_, i) => `.p${i}`)]) this.nums.union(`${this.symKey(s)}${q}`, `${k}${q}`)
     }
+    const gen = ts.isCallExpression(n) ? this.effectFn(n) : undefined
+    if (gen) {
+      // the generator's return value is the effect's success value
+      const r = this.checker.getSignatureFromDeclaration(gen)!.getReturnType(), a = typeArgs(this.checker, r)[1]
+      if (a) this.nums.link(a, `${this.ret(gen)}.1`, `${this.nums.id(gen)}.fx.0`)
+    }
     if (ts.isFunctionTypeNode(n)) {
       const k = this.nums.id(n)
       n.parameters.forEach((p, i) => { if (ts.isIdentifier(p.name)) this.nums.link(this.t(p), `${k}.p${i}`, this.slot(p.name)!) })
@@ -202,10 +232,11 @@ export class Converter {
     const sig = this.checker.getResolvedSignature(n)
     const d = sig?.declaration
     if (!sig || !d) return
-    if (ts.isCallExpression(n) && this.inFiles(d) && !ts.isJSDocSignature(d)) {
-      const f = this.nums.id(d)
+    const own = ts.isCallExpression(n) ? this.callee(n) : undefined
+    if (own) {
+      const f = this.nums.id(own)
       args.forEach((a, i) => { const p = sig.getParameters()[i]; if (p) this.linkEx(a, `${f}.p${i}`, this.checker.getTypeOfSymbol(p)) })
-      this.nums.link(sig.getReturnType(), this.slot(n)!, `${f}.r`)
+      this.nums.link(sig.getReturnType(), this.slot(n)!, (own as ts.FunctionExpression).asteriskToken ? `${f}.fx` : `${f}.r`)
       return
     }
     const g = ts.isJSDocSignature(d) ? undefined : this.checker.getSignatureFromDeclaration(d)
@@ -378,6 +409,8 @@ export class Converter {
 
   // ---------------------------------------------------------------- output
 
+  /** Functions written so far, without `main`. */
+  get converted(): number { return [...this.fns.values()].filter((f) => !(f instanceof Unsupported) && f.kind !== "layer" && f.name !== "main").length }
   render(ns: string): string {
     // capabilities such as printing spread along the call graph
     const all = [...this.fns.values()].filter((f): f is Fn => !(f instanceof Unsupported))
