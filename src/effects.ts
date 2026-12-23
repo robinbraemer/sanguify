@@ -434,7 +434,17 @@ export class EffectConverter extends Emitter {
     this.enter(f, () => { if (layer) this.layer(f, init!, layer); else this.fn(f, ts.isFunctionDeclaration(d) ? d : this.effectFn(init) ?? init!, this.effectFn(init) && init) }, d)
     return name
   }
+  /** Is `n` part of a top-level function, which is converted on its own? */
+  private inFunction(n: ts.Node): boolean {
+    let p = n
+    while (!ts.isSourceFile(p.parent)) p = p.parent
+    if (ts.isFunctionDeclaration(p)) return true
+    const d = ts.isVariableStatement(p) ? p.declarationList.declarations.find((x) => n.pos >= x.pos && n.end <= x.end)?.initializer : undefined
+    return !!d && (ts.isArrowFunction(d) || ts.isFunctionExpression(d) || !!this.effectFn(d))
+  }
   protected enter(f: Fn, go: () => void, key: ts.Node): void {
+    const shared = [...this.sharing.found].find(([n]) => n.getSourceFile() === key.getSourceFile() && n.pos >= key.pos && n.end <= key.end && (!ts.isSourceFile(key) || !this.inFunction(n)))
+    if (shared) { const e = this.refusal(...shared); this.fns.set(key, e); throw e }
     const saved = [this.cur, this.bound, this.aliases, this.locals, this.top, this.effects, this.piped] as const
     this.cur = f; this.bound = new Map(); this.aliases = new Map(); this.locals = new Set(); this.top = true; this.effects = new Map(); this.piped = undefined
     try { go() } catch (e) { if (e instanceof Unsupported) this.fns.set(key, e); throw e } finally { [this.cur, this.bound, this.aliases, this.locals, this.top, this.effects, this.piped] = saved as any }
@@ -650,18 +660,10 @@ export class EffectConverter extends Emitter {
     const key = this.slot(d.name)
     const w = { t: d.type ? this.checker.getTypeFromTypeNode(d.type) : this.checker.getTypeOfSymbolAtLocation(s, d), key }
     if (!i) return this.optional(w.t) ? `let ${this.fresh(d.name.text)}: ${this.ty(w.t, key, d)} = .None` : this.no(d, "uninitialised variable")
-    if (this.kind(this.t(i)) === "Array" && this.isPlace(i) && this.mutated(s)) return this.no(d, "second name for a mutable array")
     const v = this.own(i, w)
     const typed = /^-?[\d.]+$|^\.|^\[|^if |^match |^\{|^try /.test(v) || (this.isNum(i) && !/[a-z_]\(/.test(v))
     const n = this.fresh(d.name.text)
     return `let ${n}${typed ? `: ${this.ty(w.t, key, d)}` : ""} = ${v}`
-  }
-  private mutated(s: ts.Symbol): boolean {
-    const d = s.valueDeclaration!
-    let r = false
-    const see = (n: ts.Node): void => { if (ts.isIdentifier(n) && this.sym(n) === s && ts.isPropertyAccessExpression(n.parent) && ["push", "pop", "sort", "splice", "reverse", "shift", "unshift"].includes(n.parent.name.text)) r = true; ts.forEachChild(n, see) }
-    see(this.fnOf(d))
-    return r
   }
   private effectful(e: ts.Expression): string {
     const x = strip(e)

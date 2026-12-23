@@ -20,6 +20,7 @@ Everything below follows from three promises to the user:
 | Path | Contents |
 |---|---|
 | `src/numbers.ts` | decides for every `number` whether it is `i64` or `f64` |
+| `src/sharing.ts` | finds objects that two names share while one of them changes |
 | `src/convert.ts` | types, structs, enums and how values flow between them |
 | `src/emit.ts` | expressions, array and `Option` functions |
 | `src/effects.ts` | effects, services, layers, functions and statements |
@@ -31,6 +32,7 @@ Everything below follows from three promises to the user:
 | `test/compare.ts` | the comparison with details for every function |
 | `test/refused.ts` | code that has to be refused, with the reason |
 | `test/fuzz.ts` | writes random functions and compares them |
+| `test/fuzz_sharing.ts` | writes random functions that pass changing objects around |
 | `test/program.sh` | converts a whole program and compares its output |
 | `examples/` | programs for the README, `orders.blood` is generated |
 | `out/` | generated, not in git |
@@ -70,6 +72,7 @@ bun run fuzz --seed 7                 # 60 random functions
 
 These have all caused wrong results before:
 
+- JavaScript hands on the same object, Blood copies or moves it. That is the same only if nobody changes it afterwards. `src/sharing.ts` refuses the rest.
 - A `number` can be `NaN`, infinite or `-0`, an `i64` can't. `1 / -0` makes the lost sign visible. Convert the operands to `f64` before an operation, not its result afterwards.
 - `Math.floor` and its relatives give an integer only if their operand is certainly finite.
 - `Math.max` returns `NaN` if any argument is `NaN`. In Blood that is `std.f64.maximum`, not `std.num.max`.
