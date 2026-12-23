@@ -1,0 +1,43 @@
+namespace exact
+
+/// Any bit pattern, so zeros, subnormals, infinities and huge exponents all come up.
+priv fn any_float(mut t: std.Tape) -> f64 { std.f64.from_bits(t.uint_span(0, std.u64.MAX)) }
+/// Magnitudes around the points where the notation switches.
+priv fn near_switch(mut t: std.Tape) -> f64 {
+    let x = t.int_span(-99999, 99999).to_f64() + 0.5
+    let e = t.int_span(-14, 24)
+    std.num.parse_f64("${x}e${e}") ?? 0.0
+}
+priv fn holds(x: f64) -> bool {
+    let s = number(x)
+    if x != x { return s == "NaN" }
+    if x == 0.0 { return s == "0" }
+    let a = x.abs()
+    if a > std.f64.MAX { return s == "Infinity" || s == "-Infinity" }
+    // reading the text gives the same number back
+    if (std.num.parse_f64(s) ?? 0.0) != x { return false }
+    // JS uses an exponent below 1e-6 and from 1e21, and never writes `.0`
+    s.contains("e") == (a < 0.000001 || a >= 1e21) && !s.ends_with(".0")
+}
+
+test "any float reads back and has the JS form" (seed: u64, mut t: std.Tape) {
+    let x = any_float(mut t)
+    assert holds(x)
+}
+test "floats near the notation switches" (seed: u64, mut t: std.Tape) {
+    let x = near_switch(mut t)
+    assert holds(x)
+}
+
+/// Single values that random numbers practically never hit, each compared with JS's exact text.
+test "the special values" {
+    let zero: f64 = 0.0
+    let huge: f64 = std.f64.MAX
+    assert number(zero) == "0" && number(-zero) == "0"
+    assert number(huge * 10.0) == "Infinity" && number(huge * -10.0) == "-Infinity"
+    assert number(huge * 10.0 * zero) == "NaN"
+    assert number(1e21) == "1e+21" && number(-1.5e300) == "-1.5e+300"
+    assert number(999999999999999900000.0) == "999999999999999900000"
+    assert number(0.000001) == "0.000001" && number(1e-7) == "1e-7"
+    assert number(5.0) == "5" && number(-5.0) == "-5" && number(202.5) == "202.5" && number(1e16) == "10000000000000000"
+}

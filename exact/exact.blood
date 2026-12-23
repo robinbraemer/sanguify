@@ -1,0 +1,28 @@
+/// Number text exactly as the TypeScript original prints it. Programs converted with `--native` don't use this.
+namespace exact
+
+/// Blood's compact form, except for zero, the infinities and the range where the two switch to exponents.
+pub fn number(n: f64) -> str {
+    if n == 0.0 { return "0" }
+    let s: str = ""
+    s.push_f64_shortest_compact(n)
+    if s == "inf" { return "Infinity" }
+    if s == "-inf" { return "-Infinity" }
+    let at = s.find("e") ?? s.len()
+    if at == s.len() { return s }
+    let exp = std.num.parse_i64(s[at + 1..s.len()].clone()) ?? 0
+    if exp < -6 { return s }
+    if exp > 20 { return "${s[0..at]}e+${exp}" }
+    let start: u64 = if n < 0.0 { 1 } else { 0 }
+    let digits = s[start..at].clone().replace(".", "")
+    let out: str = if n < 0.0 { "-" } else { "" }
+    if exp < 0 {
+        out.push("0.")
+        for _i in 1..-exp { out.push("0") }
+        out.push(digits)
+    } else {
+        out.push(digits)
+        for _i in digits.len().to_i64()..=exp { out.push("0") }
+    }
+    out
+}

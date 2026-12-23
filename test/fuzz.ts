@@ -1,0 +1,43 @@
+// bun test/fuzz.ts [--seed N] [--count N]  writes random functions to out/fuzz/fuzz.ts and compares them
+import * as path from "node:path"
+const arg = (n: string, d: number) => { const i = process.argv.indexOf(n); return i < 0 ? d : Number(process.argv[i + 1]) }
+const seed = arg("--seed", 1), count = arg("--count", 60)
+let s = seed * 7919 + 1
+const rnd = (n: number) => { s = (s * 48271) % 2147483647; return s % n }
+const pick = <A>(xs: ReadonlyArray<A>): A => xs[rnd(xs.length)]!
+
+// Products are kept small: integers beyond 2^53 are a known, documented difference.
+const small = (x: string) => `(${x}) % ${pick([7, 100, 1000])}`
+const num = (d: number): string => {
+  if (d === 0) return pick(["a", "b", "c", "x / 8", "y / 3", String(rnd(20)), "0.5", "xs.length"])
+  const l = () => num(d - 1)
+  return pick([
+    () => `${l()} + ${l()}`, () => `${l()} - ${l()}`, () => `${l()} - (${l()} - ${l()})`, () => `(${l()} + ${l()}) - ${l()}`,
+    () => `${small(l())} * (${small(l())})`, () => `(${l()}) / (${l()})`, () => `(${l()}) / 4`, () => small(l()), () => `-(${l()})`,
+    () => `Math.max(${l()}, ${l()})`, () => `Math.min(${l()}, ${l()})`, () => `Math.abs(${l()})`,
+    () => `Math.${pick(["floor", "ceil", "trunc", "round"])}(${small(l())})`, () => `(${bool(d - 1)} ? ${l()} : ${l()})`,
+    () => `xs.reduce((s, v) => s + v % 10, ${l()})`, () => `xs.filter((v) => v ${pick([">", "<=", "!=="])} ${rnd(9)}).length`
+  ])()
+}
+const bool = (d: number): string => {
+  if (d === 0) return pick(["p", "q", "a < b", "c >= 3", "x === y", 't === "a"', "t.length > 2"])
+  const l = () => bool(d - 1)
+  return pick([() => `(${l()} && ${l()})`, () => `(${l()} || ${l()})`, () => `!(${l()})`, () => `${num(d - 1)} ${pick(["<", ">", "<=", ">=", "===", "!=="])} ${num(d - 1)}`, () => `xs.${pick(["some", "every"])}((v) => v > ${num(0)})`])()
+}
+const text = (d: number): string => d === 0 ? pick(["t", '"k"', "u"]) : pick([() => `\`${"${"}${num(d - 1)}}|${"${"}${text(d - 1)}}\``, () => `${text(d - 1)} + ${text(d - 1)}`, () => `(${bool(d - 1)} ? ${text(d - 1)} : ${text(d - 1)})`])()
+const PARAMS = "a: number, b: number, c: number, x: number, y: number, p: boolean, q: boolean, t: string, u: string, xs: ReadonlyArray<number>"
+const fn = (i: number): string => {
+  const kind = pick(["number", "number", "boolean", "string"] as const), d = 2 + rnd(2)
+  const e = kind === "number" ? num(d) : kind === "boolean" ? bool(d) : text(d)
+  return rnd(3) === 0
+    ? `const f${i} = (${PARAMS}): ${kind} => {\n  let acc = ${rnd(5)}\n  for (const v of xs) {\n    if (v % 3 === 0) continue\n    acc += v % 5${rnd(2) ? " / 2" : ""}\n    if (acc > ${20 + rnd(50)}) break\n  }\n  const r = ${e}\n  return ${kind === "number" ? "acc - r" : kind === "boolean" ? "acc > 5 !== r" : "`${acc} ${r}`"}\n}`
+    : `const f${i} = (${PARAMS}): ${kind} => ${e}`
+}
+const out = path.join(import.meta.dir, "..", "out", "fuzz", `fuzz${seed}.ts`)
+await Bun.write(out, `export {}\n${Array.from({ length: count }, (_, i) => fn(i)).join("\n")}\n`)
+const r = Bun.spawnSync(["bun", path.join(import.meta.dir, "compare.ts"), "--cases", "40", "--seed", String(seed), out])
+const lines = (r.stdout.toString() + r.stderr.toString()).trim().split("\n")
+const same = lines.filter((l) => l.startsWith("same")).length
+console.log(`seed ${seed}: ${same} of ${count} functions same`)
+for (const l of lines) if (!l.startsWith("same")) console.log(`  ${l.slice(0, 420)}`)
+process.exitCode = same === count ? 0 : 1
