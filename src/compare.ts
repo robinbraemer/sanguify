@@ -25,7 +25,7 @@ const STRINGS = ["", "a", "abc", " ", "ä", "ß", "😀", "e\u0301", "a\nb", "$x
 /** A type in both languages: the original says which values there are, the converted one how they are written. */
 interface Slot { readonly t: ts.Type; readonly ty: Type }
 interface Column extends Slot { readonly changes: boolean }
-interface Target { readonly name: string; readonly blood: string; readonly params: ReadonlyArray<Column>; readonly result: Slot; readonly effect: boolean; readonly errors: ReadonlyArray<{ readonly name: string; readonly type: ts.Type }>; readonly signature: Signature }
+interface Target { readonly name: string; readonly at: ts.Node & { readonly name?: ts.Node }; readonly blood: string; readonly params: ReadonlyArray<Column>; readonly result: Slot; readonly effect: boolean; readonly errors: ReadonlyArray<{ readonly name: string; readonly type: ts.Type }>; readonly signature: Signature }
 
 /** Makes inputs for the functions of a program and writes them as Blood. */
 class Inputs {
@@ -137,13 +137,13 @@ class Inputs {
 
   targets(): Target[] {
     return this.r.converted.functions.flatMap((signature): Target[] => {
-      const { source } = this.r, name = signature.name
-      const d = source.statements.flatMap((s): ReadonlyArray<ts.VariableDeclaration | ts.FunctionDeclaration> => ts.isFunctionDeclaration(s) ? [s] : ts.isVariableStatement(s) ? s.declarationList.declarations : []).find((x) => x.name?.getText() === name)!
+      const name = signature.name, d = this.r.reader.nodes.get(name)!, top = d && (ts.isFunctionDeclaration(d) ? d.parent : d.parent.parent.parent)
+      if (!top || !ts.isSourceFile(top)) return [] // generic, or a function inside another one
       const s = d && this.types.checker.getTypeAtLocation(d.name!).getCallSignatures()[0]
-      if (!s || s.typeParameters) return [] // a constant, or a function inside another one
+      if (!s || s.typeParameters) return [] // a constant
       const r = s.getReturnType(), effect = this.types.kind(r) === "Effect", [A, E] = effect ? this.types.effectArgs(r, d) : [r, undefined]
       const params = this.types.parameters(s, d).map((p, i) => ({ t: p.type, ...signature.params[i]! }))
-      return [{ name, blood: signature.blood, params, result: { t: A, ty: signature.result }, effect, errors: E ? this.types.errors(E, d) : [], signature }]
+      return [{ name, at: d, blood: signature.blood, params, result: { t: A, ty: signature.result }, effect, errors: E ? this.types.errors(E, d) : [], signature }]
     })
   }
 }
@@ -168,12 +168,12 @@ const beyond = (v: unknown): boolean => typeof v === "number" ? Number.isInteger
 
 const show = (v: unknown): string => JSON.stringify(v, (_, x) => typeof x === "number" && (!Number.isFinite(x) || Object.is(x, -0)) ? `<${Object.is(x, -0) ? "-0" : x}>` : x === undefined ? "<undefined>" : x) ?? "undefined"
 
-/** The program without its last step: functions and layers become exports. */
-const original = (src: ts.SourceFile, names: string[], layers: string[], entry: ts.Node | undefined): string => {
+/** A file of the program without its last step. Functions and layers become exports, under their names in Blood's program. */
+const original = (src: ts.SourceFile, fns: ReadonlyMap<string, string>, layers: ReadonlyArray<string>, entry: ts.Node | undefined): string => {
   // an entry stands for the library's own function, which its proof has to call
-  const own = (s: ts.Statement) => entry !== undefined && (s === entry.parent.parent || ts.isImportDeclaration(s) && (s.moduleSpecifier as ts.StringLiteral).text === "transfuse")
+  const own = (s: ts.Statement) => entry?.getSourceFile() === src && (s === entry.parent.parent || ts.isImportDeclaration(s) && (s.moduleSpecifier as ts.StringLiteral).text === "transfuse")
   const text = src.statements.filter((s) => !ts.isExpressionStatement(s) && !own(s)).map((s) => s.getFullText()).join("")
-  return `${text}\nexport const __fns = { ${names.join(", ")} }\nexport const __layers = [${layers.join(", ")}]\n`
+  return `${text}\nexport const __fns = { ${[...fns].map(([as, name]) => `${JSON.stringify(as)}: ${name}`).join(", ")} }\nexport const __layers = [${layers.join(", ")}]\n`
 }
 
 /** The TypeScript side. A call that takes too long is given up and the process replaced. */
@@ -210,8 +210,13 @@ export const compare = async (file: string, dir: string, { cases = 300, seed = 1
   const inputs = new Inputs(r), found = inputs.targets(), skipped = r.refused.map((x): [string, string] => [x.within || path.basename(file), `${x.file}:${x.line}: ${x.why}`])
   inputs.rand = random(seed)
   fs.mkdirSync(out, { recursive: true })
-  fs.writeFileSync(path.join(out, "original.ts"), original(r.source, found.map((t) => t.name), [...r.layers.values()], r.entry))
-  const ts_ = new Original(path.join(out, "original.ts"))
+  // the original runs where it is, with these texts instead of the files
+  const texts = Object.fromEntries(r.files.flatMap((f) => {
+    const fns = new Map(found.filter((t) => t.at.getSourceFile() === f).map((t) => [t.name, t.at.name!.getText()])), layers = f === r.source ? [...r.layers.values()] : []
+    return f === r.source || fns.size + layers.length > 0 ? [[f.fileName, original(f, fns, layers, r.entry)]] : []
+  }))
+  fs.writeFileSync(path.join(out, "original.json"), JSON.stringify(texts))
+  const ts_ = new Original(path.join(out, "original.json"))
   const chunks: string[] = [], tested = new Map<string, Case[]>()
   for (const t of found) {
     if (t.signature.prints) { skipped.push([t.name, "prints instead of returning"]); continue }

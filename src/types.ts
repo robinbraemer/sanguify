@@ -25,7 +25,15 @@ export class Types {
   protected site: ts.Node | undefined
 
   /** `files` are converted: the program first, then what the library brings. */
-  constructor(readonly program: ts.Program, readonly files: ReadonlyArray<ts.SourceFile>) { this.checker = program.getTypeChecker() }
+  constructor(readonly program: ts.Program, readonly files: ReadonlyArray<ts.SourceFile>) { this.checker = program.getTypeChecker(); this.known_ = new Set(files) }
+  private readonly known_: ReadonlySet<ts.SourceFile>
+  /** Does the library bring this file, and not the program? */
+  protected shared(_: ts.SourceFile): boolean { return false }
+  /** What a file is called in messages. */
+  nameOf(f: ts.SourceFile): string {
+    const near = path.relative(process.cwd(), f.fileName)
+    return near.startsWith("..") ? path.basename(f.fileName) : near
+  }
 
   /** Numbers for expressions, variables and number types come from the same row. */
   protected next(): number { return this.ids++ }
@@ -39,7 +47,7 @@ export class Types {
   /** The line in the function that is being read. */
   protected line(n: ts.Node): number {
     const f = n.getSourceFile()
-    if (this.site && f !== this.site.getSourceFile() && f !== this.files[0]) return this.line(this.site)
+    if (this.site && f !== this.site.getSourceFile() && this.shared(f)) return this.line(this.site)
     return f.getLineAndCharacterOfPosition(n.getStart()).line + 1
   }
   /** The expression without parentheses and type annotations. A parameter of an inlined function is its argument. */
@@ -53,7 +61,7 @@ export class Types {
     const s = this.stands.size > 0 && ts.isIdentifier(e) ? this.sym(e) : undefined, a = s && this.stands.get(s)
     return a ? this.strip(a) : e
   }
-  inFiles(n: ts.Node | undefined): boolean { return !!n && this.files.includes(n.getSourceFile()) }
+  inFiles(n: ts.Node | undefined): boolean { return !!n && this.known_.has(n.getSourceFile()) }
   sym(n: ts.Node): ts.Symbol | undefined {
     const s = ts.isShorthandPropertyAssignment(n.parent) && n.parent.name === n ? this.checker.getShorthandAssignmentValueSymbol(n.parent) : this.checker.getSymbolAtLocation(n)
     return s && s.flags & ts.SymbolFlags.Alias ? this.checker.getAliasedSymbol(s) : s
@@ -65,16 +73,25 @@ export class Types {
   lib(n: ts.Expression): string | undefined {
     if (ts.isPropertyAccessExpression(n) && ts.isIdentifier(n.expression)) {
       const d = this.checker.getSymbolAtLocation(n.expression)?.declarations?.[0]
+      if (d && this.isOwn(this.sym(n.expression))) return undefined
       if (d && (ts.isImportSpecifier(d) || ts.isNamespaceImport(d) || ts.isImportClause(d))) return `${ts.isImportSpecifier(d) ? (d.propertyName ?? d.name).text : this.module(d)}.${n.name.text}`
       if (d && !this.inFiles(d) && ["Math", "Number", "Array", "Object", "console", "JSON", "String", "Date"].includes(n.expression.text)) return `js.${n.expression.text}.${n.name.text}`
     }
     if (ts.isIdentifier(n)) {
       const d = this.checker.getSymbolAtLocation(n)?.declarations?.[0]
-      if (d && ts.isImportSpecifier(d) && !this.importPath(d).startsWith(".")) return `${this.module(d)}.${(d.propertyName ?? d.name).text}`
+      if (d && ts.isImportSpecifier(d) && !this.isOwn(this.sym(n))) return `${this.module(d)}.${(d.propertyName ?? d.name).text}`
       if (!d && n.text === "undefined") return "undefined"
     }
     return undefined
   }
+  /** What `x` or `File.x`, after `import * as File`, stands for. */
+  meant(n: ts.Expression): ts.Symbol | undefined {
+    if (ts.isIdentifier(n)) return this.sym(n)
+    const from = ts.isPropertyAccessExpression(n) && ts.isIdentifier(n.expression) ? this.sym(n.expression)?.declarations?.[0] : undefined
+    return from && ts.isSourceFile(from) ? this.sym((n as ts.PropertyAccessExpression).name) : undefined
+  }
+  /** Something the program itself defines, in whatever file. */
+  private isOwn(s: ts.Symbol | undefined): boolean { return s?.declarations?.some((d) => this.inFiles(d)) ?? false }
   /** `Effect` for `effect/Effect`; other packages keep their whole name. */
   private module(n: ts.Node): string { const p = this.importPath(n); return p.startsWith("effect/") ? path.basename(p) : p }
   private importPath(n: ts.Node): string {

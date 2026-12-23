@@ -1,5 +1,4 @@
 // Reads what an Effect program means: running an effect is a direct call, its requirements are services.
-import * as path from "node:path"
 import ts from "typescript"
 import { Code, isLambda, type Lambda, type Ready } from "./code.ts"
 import type { Expr, Function, Handler, Layer, Operation, Param, Program, Refusal, Service, Type } from "./model.ts"
@@ -40,7 +39,13 @@ export class Reader extends Code {
   /** The functions of Blood beside those entries. */
   readonly natives = new Set<string>()
 
-  constructor(program: ts.Program, files: ReadonlyArray<ts.SourceFile>, private readonly entries: ReadonlyMap<string, ts.VariableDeclaration> = new Map()) { super(program, files) }
+  constructor(program: ts.Program, files: ReadonlyArray<ts.SourceFile>, private readonly entries: ReadonlyMap<string, ts.VariableDeclaration> = new Map()) { super(program, files); this.brought = new Set([...entries.values()].map((d) => d.getSourceFile())) }
+  private readonly brought: ReadonlySet<ts.SourceFile>
+  protected override shared(f: ts.SourceFile): boolean { return this.brought.has(f) && f !== this.files[0] }
+  override nameOf(f: ts.SourceFile): string {
+    const key = this.shared(f) && [...this.entries].find(([, d]) => d.getSourceFile() === f)?.[0]
+    return key ? `${key} of the library` : super.nameOf(f)
+  }
   /** `const stock = yield* Stock` */
   private aliases = new Map<ts.Symbol, string>()
 
@@ -60,7 +65,7 @@ export class Reader extends Code {
     const l = this.lib(x)
     if (l === "Effect.void") return this.unit(x)
     if (l) return this.no(x, l)
-    if (ts.isIdentifier(x)) return this.runName(x)
+    if (ts.isIdentifier(x) || ts.isPropertyAccessExpression(x) && this.meant(x)) return this.runName(x)
     if (!ts.isCallExpression(x)) return this.no(x, "effect from an object")
     const own = this.apply(x, this.t(x), (e) => this.run(e))
     if (own) return own
@@ -74,26 +79,26 @@ export class Reader extends Code {
       return this.make(mod, f, [...a], x)
     }
     const ty = () => this.type(this.success(x), x)
-    if (ts.isPropertyAccessExpression(x.expression)) {
+    const d = this.callee(x)
+    if (!d && ts.isPropertyAccessExpression(x.expression)) {
       const o = x.expression.expression, m = x.expression.name.text
       if (m === "pipe") return this.pipeline(x, o, x.arguments, 0)
       const s = ts.isIdentifier(o) ? this.sym(o) : undefined, service = s && this.aliases.get(s)
       if (service) return this.node(x, ty(), { Operation: { service, name: m, args: this.arguments(this.checker.getResolvedSignature(x)!, x.arguments, x) } })
       return this.no(x, `effect from .${m}()`)
     }
-    const d = this.callee(x)
     if (d && this.isGeneric(d)) return this.generic(d, x)
     if (d) { const args = this.arguments(this.checker.getResolvedSignature(x)!, x.arguments, x); return this.node(x, ty(), { Call: { name: this.need(d, x), args } }) }
     return this.no(x, "effect from a computed function")
   }
-  private runName(x: ts.Identifier): Expr {
-    const s = this.sym(x), written = s && this.effects.get(s)
+  private runName(x: ts.Identifier | ts.PropertyAccessExpression): Expr {
+    const s = this.meant(x), written = s && this.effects.get(s)
     if (written) return isReady(written) ? written.make() : this.run(written)
     const v = s && this.vars.get(s)
     if (v) { const e = v(); if (typeof e.ty === "object" && "Code" in e.ty && e.ty.Code.takes.length === 0) return this.node(x, this.renewed(e.ty.Code.value), { Run: { id: (e.kind as { Var: { id: number } }).Var.id, args: [] } }) }
     const d = s?.valueDeclaration
     if (d && ts.isVariableDeclaration(d) && this.inFiles(d) && ts.isSourceFile(d.parent.parent.parent)) return this.node(x, this.type(this.success(x), x), { Call: { name: this.need(d, x), args: [] } })
-    return this.no(x, this.isEffect(x) ? `effect ${x.text}` : `yield* of ${this.show(this.t(x)).slice(0, 40)}`)
+    return this.no(x, this.isEffect(x) ? `effect ${x.getText()}` : `yield* of ${this.show(this.t(x)).slice(0, 40)}`)
   }
   private fail(e: ts.Expression, at: ts.Node): Expr { return this.node(at, "Never", { Fail: { error: this.failure(e) } }) }
   /** Text and numbers get a record around them, Blood wants a name for every error. */
@@ -417,7 +422,7 @@ export class Reader extends Code {
     const f = at.getSourceFile()
     throw new Unsupported(f, f.getLineAndCharacterOfPosition(at.getStart()).line + 1, `${short} has no entry in the library`, key)
   }
-  private inLibrary(n: ts.Node): boolean { const f = n.getSourceFile(); return [...this.entries.values()].some((d) => d.getSourceFile() === f) }
+  private inLibrary(n: ts.Node): boolean { return this.brought.has(n.getSourceFile()) }
   /** `blood(".trim", s)`: a function of Blood itself. */
   private native(x: ts.CallExpression, to: ts.Type): Expr {
     const [name, ...args] = x.arguments, m = (name && ts.isStringLiteral(name) ? NATIVE.exec(name.text) : null) ?? this.no(x, "this function of Blood"), path = m[1]!
@@ -488,7 +493,7 @@ export class Reader extends Code {
     throw new Unsupported(f, f.getLineAndCharacterOfPosition(at.getStart()).line + 1, why, missing)
   }
 
-  private isGeneric(d: ts.Node): boolean { return this.typeParameters(d).length > 0 || d.getSourceFile() !== this.files[0] }
+  private isGeneric(d: ts.Node): boolean { return this.typeParameters(d).length > 0 || this.shared(d.getSourceFile()) }
   /** A call of a generic function of the program: Blood gets one function for the types it is called with. */
   protected override generic(d: ts.Node, x: ts.CallExpression): Expr {
     const f = (ts.isVariableDeclaration(d) ? this.strip(d.initializer!) : d) as Lambda, s = this.checker.getResolvedSignature(x)!, types = new Map<ts.Type, ts.Type>(), own = this.checker.getSignatureFromDeclaration(f)!
@@ -508,7 +513,7 @@ export class Reader extends Code {
       if (missing) return this.no(at, `type ${missing.name.text} of this call`)
       const args = f.parameters.map((p, i) => give(p, i, this.t(p))), [A] = this.kind(to) === "Effect" ? this.args3(to, at) : [to]
       const base = (d as ts.VariableDeclaration).name.getText()
-      const text = `${path.basename(d.getSourceFile().fileName)}:${d.pos}:${JSON.stringify([...types.values()].map((t) => this.isFunction(t) ? this.code(t, at) : this.type(t, at)), (k, v) => k === "slot" ? 0 : v as unknown)}`
+      const text = `${this.nameOf(d.getSourceFile())}:${d.pos}:${JSON.stringify([...types.values()].map((t) => this.isFunction(t) ? this.code(t, at) : this.type(t, at)), (k, v) => k === "slot" ? 0 : v as unknown)}`
       const name = this.reading.find((r) => r.text === text)?.name ?? this.copied.get(text) ?? this.makeCopy(d as ts.VariableDeclaration, base, text, at)
       return this.node(at, this.type(A, at), { Call: { name, args } })
     } finally { [this.bound, this.shapes] = old }
@@ -591,7 +596,7 @@ export class Reader extends Code {
         return this.fresh(() => {
           // the declared row counts; parameter names are the implementation's
           const params = at.params.map((q, i) => { const own = f.parameters[i]?.name; const v = this.param(own && ts.isIdentifier(own) ? own.text : `_${q.name}`, q.ty); if (own) this.bind(own, v); return v })
-          return { name: at.name, file: path.basename(p.getSourceFile().fileName), line: this.line(p), params, result: at.result, fails: at.fails, needs: [], constant: false, generic: null, body: this.body(f, r) }
+          return { name: at.name, file: this.nameOf(p.getSourceFile()), line: this.line(p), params, result: at.result, fails: at.fails, needs: [], constant: false, generic: null, body: this.body(f, r) }
         })
       })
       this.layers.set(d, { name, service, operations })
@@ -641,7 +646,7 @@ export class Reader extends Code {
   }
   private functionOf(d: ts.FunctionDeclaration | ts.VariableDeclaration, name: string): Function {
     const init = ts.isVariableDeclaration(d) ? this.strip(d.initializer!) : undefined, wrapped = this.effectFn(init)
-    const n = ts.isFunctionDeclaration(d) ? d : wrapped ?? init!, at = { name, file: path.basename(d.getSourceFile().fileName), line: this.line(d), generic: null }
+    const n = ts.isFunctionDeclaration(d) ? d : wrapped ?? init!, at = { name, file: this.nameOf(d.getSourceFile()), line: this.line(d), generic: null }
     if (!ts.isArrowFunction(n) && !ts.isFunctionExpression(n) && !ts.isFunctionDeclaration(n)) {
       const t = this.t(d.name!), effect = this.isEffect(n), row = this.row(t, n)
       return { ...at, params: [], ...row, constant: !effect, body: effect ? this.whole(n) : this.value(n, t) }
@@ -716,12 +721,14 @@ export class Reader extends Code {
     const guard = <A>(within: string, f: () => A): A | undefined => {
       try { return f() } catch (e) {
         if (!(e instanceof Unsupported)) throw e
-        const { line, why, missing } = e, file = path.basename(e.at.fileName)
+        const { line, why, missing } = e, file = this.nameOf(e.at)
         refused.set(`${file}:${line}:${why}:${all ? within : ""}`, { file, line, why, within, ...(missing ? { missing } : {}) })
         return undefined
       }
     }
     const last = file.statements.filter((s) => ts.isExpressionStatement(s))
+    // importing a file runs what it does by itself
+    if (!all) for (const f of this.files) for (const s of f === file || this.shared(f) ? [] : f.statements) if (ts.isExpressionStatement(s)) guard("main", () => this.no(s, "top-level statement in an imported file"))
     const main = last.length > 0 && !all ? guard("main", () => this.main(file, last)) : undefined
     // reading stops at the first problem of a function, the other functions may have more
     const more = refused.size > 0 ? this.reached(file, last) : new Set<ts.Node>()
@@ -740,6 +747,10 @@ export class Reader extends Code {
       functions: main ? [...order, main] : order, next: this.next()
     }
     return { program: complete(program), refused: [...refused.values()], layerOf }
+  }
+  /** The functions of the program that were read, by their names in the model. */
+  get nodes(): ReadonlyMap<string, ts.FunctionDeclaration | ts.VariableDeclaration> {
+    return new Map([...this.functions].flatMap(([d, f]) => typeof f === "object" && !(f instanceof Unsupported) ? [[f.name, d as ts.FunctionDeclaration | ts.VariableDeclaration] as const] : []))
   }
   /** The declarations of `file` that something in `from` leads to. */
   private reached(file: ts.SourceFile, from: ReadonlyArray<ts.Node>): Set<ts.Node> {
@@ -763,7 +774,7 @@ export class Reader extends Code {
         for (const e of this.errors(this.args3(this.t(a), a)[1], a)) fails.add(e.name)
         return this.run(a)
       })
-      return { name: "main", file: path.basename(file.fileName), line: this.line(last[0]!), params: [], result: "Unit", fails: [...fails].sort(), needs: [], constant: false, generic: null, body: this.block(file, [...steps, this.unit(last[0]!)]) }
+      return { name: "main", file: this.nameOf(file), line: this.line(last[0]!), params: [], result: "Unit", fails: [...fails].sort(), needs: [], constant: false, generic: null, body: this.block(file, [...steps, this.unit(last[0]!)]) }
     })
   }
 }

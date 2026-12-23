@@ -31,14 +31,18 @@ export const decode = (v: unknown): unknown => {
 export type Answer = { readonly kind: "value" | "error"; readonly value: unknown; readonly args: unknown[] } | { readonly kind: "defect" }
 
 if (import.meta.main) {
-  const mod = await import(process.argv[2]!) as { __fns: Record<string, (...a: unknown[]) => unknown>; __layers: Layer.Layer<never>[] }
-  const layer = Layer.mergeAll(...mod.__layers as [Layer.Layer<never>])
+  const texts = JSON.parse(await Bun.file(process.argv[2]!).text()) as Record<string, string>
+  Bun.plugin({ name: "original", setup: (b) => { b.onLoad({ filter: /\.[cm]?tsx?$/ }, async (a) => ({ contents: texts[a.path] ?? await Bun.file(a.path).text(), loader: a.path.endsWith("x") ? "tsx" : "ts" })) } })
+  const mods: Array<{ __fns: Record<string, (...a: unknown[]) => unknown>; __layers: Layer.Layer<never>[] }> = []
+  for (const f of Object.keys(texts)) mods.push(await import(f))
+  const fns = Object.assign({}, ...mods.map((m) => m.__fns)) as Record<string, (...a: unknown[]) => unknown>
+  const layer = Layer.mergeAll(...mods.flatMap((m) => m.__layers) as [Layer.Layer<never>])
   process.on("message", (m: { name: string; effect: boolean; args: unknown[] }) => {
     const args = m.args.map(decode)
     const send = (a: Answer) => { process.send!(a) }
     const done = (kind: "value" | "error", value: unknown) => send({ kind, value: encode(value), args: args.map(encode) })
     try {
-      const raw = mod.__fns[m.name]!(...args)
+      const raw = fns[m.name]!(...args)
       if (!m.effect) return done("value", raw) // an Option counts as an effect too, so the type decides
       void Effect.runPromiseExit((raw as Effect.Effect<unknown, unknown>).pipe(Effect.provide(layer))).then((exit) => {
         if (Exit.isSuccess(exit)) return done("value", exit.value)

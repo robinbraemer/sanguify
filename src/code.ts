@@ -204,11 +204,11 @@ export abstract class Code extends Types {
     return this.no(e, `text of ${this.show(t)}`)
   }
 
-  protected name(x: ts.Identifier): Expr {
-    const s = this.sym(x), v = s && this.vars.get(s), d = s?.valueDeclaration
+  protected name(x: ts.Identifier | ts.PropertyAccessExpression): Expr {
+    const s = this.meant(x), v = s && this.vars.get(s), d = s?.valueDeclaration
     if (v) {
       const e = v()
-      if (typeof e.ty === "object" && "Option" in e.ty && this.kind(this.t(x)) !== "Option" && !this.optional(this.t(x))) return this.no(x, `${x.text} without a check right before it`)
+      if (typeof e.ty === "object" && "Option" in e.ty && this.kind(this.t(x)) !== "Option" && !this.optional(this.t(x))) return this.no(x, `${x.getText()} without a check right before it`)
       return e
     }
     if (d && ts.isVariableDeclaration(d) && ts.isVariableDeclarationList(d.parent) && ts.isSourceFile(d.parent.parent.parent) && this.inFiles(d)) {
@@ -216,7 +216,7 @@ export abstract class Code extends Types {
       const name = this.need(d, x)
       return this.node(x, this.type(this.checker.getTypeOfSymbol(s!), x), { Call: { name, args: [] } })
     }
-    return this.no(x, `name ${x.text}`)
+    return this.no(x, `name ${x.getText()}`)
   }
   protected property(x: ts.PropertyAccessExpression): Expr {
     const o = x.expression, t = this.t(o), n = x.name.text, l = this.lib(x), number = () => this.type(this.checker.getNumberType(), x)
@@ -224,6 +224,7 @@ export abstract class Code extends Types {
     if (l === "js.Number.MAX_SAFE_INTEGER") return this.number(x, Number.MAX_SAFE_INTEGER)
     if (l === "js.Math.PI") return this.number(x, Math.PI)
     if (l) return this.no(x, l)
+    if (this.meant(x)) return this.name(x)
     if (ts.isOptionalChain(x)) return this.optionalField(x, o, t, n)
     if (n === "length") {
       // the length of a text that is written down is known
@@ -525,7 +526,7 @@ export abstract class Code extends Types {
   }
   /** What a call runs: the function in these files, seen through `Effect.fn`. */
   callee(n: ts.CallExpression): ts.Node | undefined {
-    const v = ts.isIdentifier(n.expression) ? this.sym(n.expression)?.valueDeclaration : undefined
+    const v = this.meant(n.expression)?.valueDeclaration
     return v && this.inFiles(v) && (ts.isFunctionDeclaration(v) || (ts.isVariableDeclaration(v) && v.initializer && (isLambda(this.strip(v.initializer)) || this.effectFn(v.initializer)))) ? v : undefined
   }
   private call(x: ts.CallExpression, want: ts.Type): Expr {

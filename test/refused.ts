@@ -131,8 +131,11 @@ const b = (n: number): number => a(n) + 1
 const c = (n: number) => { const { x } = { x: n }; return x }
 Effect.runPromise(Console.log(\`\${b(1)} \${c(2)}\`))
 `))
+// a global object is there once
+for (const [n, f, call] of [["pushed", "(n: number): number => { xs.push(n); return xs.length }", "f(1)"], ["passed", "(l: Array<number>): number => { l.push(1); return l.length }", "f(xs)"], ["renamed", "(n: number): number => { const o = xs; o.push(n); return xs.length }", "f(1)"]] as const)
+  todo.push(() => expect(`global ${n}`, "xs, which is there once", `${HEAD}const xs: Array<number> = [1]\nconst f = ${f}\nEffect.runPromise(Console.log(\`\${${call}} \${${call}} \${xs.length}\`))\n`))
 // what a function of the library can't do is said where it is called
-todo.push(() => expect("inside the library", "inside_the_library.ts:14: for loop over fractions, in slice of the library", `${HEAD}const a = (xs: ReadonlyArray<number>, n: number): number => xs.slice(n / 2).length\nEffect.runPromise(Console.log(\`\${a([1], 2)}\`))\n`))
+todo.push(() => expect("inside the library", "inside_the_library.ts:14: for loop over fractions, in js/Array/slice of the library", `${HEAD}const a = (xs: ReadonlyArray<number>, n: number): number => xs.slice(n / 2).length\nEffect.runPromise(Console.log(\`\${a([1], 2)}\`))\n`))
 todo.push(() => expect("functions in functions", "several places", `${HEAD}const twice = (n: number, f: (n: number) => boolean): boolean => f(n) && f(n + 1)
 const a = (xs: ReadonlyArray<number>, n: number): boolean => twice(n, (x) => xs.every((y) => y > x))
 Effect.runPromise(Console.log(\`\${a([1], 2)}\`))\n`))

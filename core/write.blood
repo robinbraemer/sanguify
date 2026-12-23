@@ -961,7 +961,9 @@ pub fn Writer.val(c: Writer, mut f: Work, e: Expr, want: Type) -> Out {
 priv fn Writer.call(c: Writer, mut f: Work, e: Expr, to: str, args: Vec<Expr>) -> Out {
     let g = c.w.function(c.p, to)
     let path = c.names.lookup(to) ?? snake(to)
-    if g.constant { return word(path) }
+    // Blood makes the value anew for every use, which shows if somebody changes it
+    if g.constant && !is_literal(g.body) && c.s.changes(c.p, c.w, g.result) { f.no(e, "$to, which is there once and may be changed") }
+    if g.constant { return if is_literal(g.body) { word(path) } else { .Call { name: path, args: [] } } }
     let before: Vec<Out> = []
     let given: Vec<Out> = []
     c.apart(mut f, g, args)
