@@ -23,6 +23,7 @@ pub fn Numbers.decide(p: Program, w: World) -> Numbers {
             of_function(p, w, f, mut n)
         }
     }
+    for x in p.readers { n.reads(p, w, x) }
     let again = true
     while again {
         again = false
@@ -235,6 +236,7 @@ priv fn Expr.flow(e: Expr, p: Program, w: World, f: Function, mut n: Numbers) {
             n.same(bind.ty, inner(of.ty))
             n.into(body.ty, inner(e.ty))
         }
+        .Decode { want, .. } => { n.wants(want, e.ty) }
         .Race { first, second } => {
             n.into(first.ty, e.ty)
             n.into(second.ty, e.ty)

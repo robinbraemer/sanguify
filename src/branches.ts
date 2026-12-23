@@ -66,12 +66,14 @@ export const marked = (s: ts.Statement, checker: ts.TypeChecker, places: Place[]
 }
 
 /** The texts, patterns and numbers a function mentions, or what it calls, in the order of the code: the keys to its branches. */
-export interface Words { readonly texts: ReadonlyArray<string | RegExp>; readonly numbers: ReadonlyArray<number> }
+export interface Words { readonly texts: ReadonlyArray<string | RegExp>; readonly numbers: ReadonlyArray<number>; /** What JSON in a text has to be, by `schemas.ts`. */ readonly schemas: ReadonlyArray<number> }
 
-export const wordsOf = (d: ts.Node, checker: ts.TypeChecker, inside: (f: ts.SourceFile) => boolean): Words => {
-  const texts = new Set<string | RegExp>(), numbers = new Set<number>(), seen = new Set<ts.Node>()
+export const wordsOf = (d: ts.Node, checker: ts.TypeChecker, inside: (f: ts.SourceFile) => boolean, schemaOf: (n: ts.Node) => number | undefined): Words => {
+  const schemas = new Set<number>(), texts = new Set<string | RegExp>(), numbers = new Set<number>(), seen = new Set<ts.Node>()
   const visit = (n: ts.Node): void => {
     if (ts.isTypeNode(n)) return
+    const schema = schemaOf(n)
+    if (schema !== undefined) schemas.add(schema)
     if (ts.isStringLiteralLike(n) || ts.isTemplateHead(n) || ts.isTemplateMiddleOrTemplateTail(n)) { if (n.text) texts.add(n.text) }
     else if (ts.isNumericLiteral(n)) numbers.add(Number(n.text))
     else if (ts.isRegularExpressionLiteral(n)) { const end = n.text.lastIndexOf("/"); texts.add(new RegExp(n.text.slice(1, end), n.text.slice(end + 1))) }
@@ -85,7 +87,7 @@ export const wordsOf = (d: ts.Node, checker: ts.TypeChecker, inside: (f: ts.Sour
   }
   const go = (n: ts.Node): void => { if (!seen.has(n)) { seen.add(n); ts.forEachChild(n, visit) } }
   go(d)
-  return { texts: [...texts], numbers: [...numbers] }
+  return { texts: [...texts], numbers: [...numbers], schemas: [...schemas] }
 }
 
 /** A text the pattern finds, if it is one that can be turned around. */

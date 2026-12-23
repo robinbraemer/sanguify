@@ -75,6 +75,7 @@ impl std.Json for Kind {
             "Sleep" => .Sleep { milliseconds: field(bytes, mut at, "milliseconds")? },
             "Together" => .Together { parts: field(bytes, mut at, "parts")? },
             "EachTogether" => .EachTogether { of: field(bytes, mut at, "of")?, bind: field(bytes, mut at, "bind")?, body: field(bytes, mut at, "body")?, limit: field(bytes, mut at, "limit")? },
+            "Decode" => .Decode { text: field(bytes, mut at, "text")?, want: field(bytes, mut at, "want")?, invalid: field(bytes, mut at, "invalid")?, error: field(bytes, mut at, "error")? },
             "Race" => .Race { first: field(bytes, mut at, "first")?, second: field(bytes, mut at, "second")? },
             _ => fail unknown(at, name),
         }

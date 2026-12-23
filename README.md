@@ -138,7 +138,8 @@ Transfuse is young. It converts programs that use Effect 4, and files with funct
 
 | | Works | Refused for now |
 |---|---|---|
-| Effects | `gen`, `fn`, `map`, `flatMap`, `tap`, `all`, `forEach`, `raceFirst`, `sleep`, `ensuring`, `exit`, `match` | `promise`, `scoped`, `Stream`, `Schema` |
+| Effects | `gen`, `fn`, `map`, `flatMap`, `tap`, `all`, `forEach`, `raceFirst`, `sleep`, `ensuring`, `exit`, `match` | `promise`, `scoped`, `Stream` |
+| Schema | `decodeUnknownEffect` of JSON text: `Struct`, `Class`, `Array`, `NullOr`, `optional`, `Literals`, unions by `_tag`, limits for numbers and lengths, with Effect's error messages | patterns and checks of your own, transformations, `Record`, `encode` |
 | Errors | tagged errors, `catch`, `catchTag`, `catchTags`, `retry` a number of times | schedules with a delay |
 | Services | `Context.Service`, `Layer.succeed`, `Layer.merge` | layers built by an effect |
 | Concurrency | `concurrency` on `all` and `forEach`, `raceFirst` and `race` if one side waits | fibers, `Deferred`, `Queue`, effects at the same time that print, share state, or wait and can fail |
@@ -147,11 +148,13 @@ Transfuse is young. It converts programs that use Effect 4, and files with funct
 | Functions | what Effect's own source says of `Array`, `Option` and `Predicate`, what is in the [library](library), and what you add | |
 | Modules | your files, also those of other packages in a workspace | npm packages |
 
-Three things to know:
+Five things to know:
 
 - The example at the top is pure computation, where Effect's runtime costs the most. A program that mostly waits for a network or a disk gains far less.
 - Integers beyond 2^53 are exact in Blood, while JavaScript rounds them. One that outgrows 64 bits stops the program.
-- JavaScript can cut an emoji in half, for example with `slice`. Blood has no such text and stops the program there.
+- JavaScript can cut an emoji in half, for example with `slice`. Blood has no such text and stops the program there. In JSON it reads half an emoji as `�`.
+- To see what a schema asks for, transfuse starts your file without its top-level calls, such as `Effect.runPromise(..)`. Whatever else runs when the file is loaded runs then too.
+- JSON nested deeper than 128 levels is an error in Blood.
 
 ## Where this is going
 

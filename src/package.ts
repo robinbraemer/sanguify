@@ -112,7 +112,7 @@ export const convert = async (file: string, name: string, { native = false, all 
   const mine = [source, ...program.getSourceFiles().filter((f) => f !== source && !f.isDeclarationFile && !brought.has(f.fileName) && !f.fileName.includes("/node_modules/"))]
   const entries = new Map([...files].flatMap(([key, f]) => { const d = declared(program.getSourceFile(f)!, key); return d ? [[key, d] as const] : [] }))
   const reader = new Reader(program, [...mine, ...paths.map((f) => program.getSourceFile(f)!).filter((f) => f !== source)], entries), own = new Set(mine.map((f) => reader.nameOf(f)))
-  const nothing: Converted = { text: "", exact: false, refused: [], types: [], functions: [], gaps: [], unfit: [], fields: [] }
+  const nothing: Converted = { text: "", exact: false, reads: false, refused: [], types: [], functions: [], gaps: [], unfit: [], fields: [] }
   const rest = { reader, source, files: mine, library: "", entry: [...files].flatMap(([key, f]) => f === source.fileName ? declared(source, key) ?? [] : [])[0] }
   const bad = unusable(program, mine, (f) => reader.nameOf(f))
   if (bad.length > 0) return { converted: nothing, refused: bad, gaps: [], waiting: new Set(), layers: new Map(), ...rest }
@@ -130,7 +130,7 @@ export const convert = async (file: string, name: string, { native = false, all 
   })
   for (let p = whole({ ...(floats ? withFloats(read.program, own) : read.program), written: functionsOf(written ?? "") }); ;) {
     const converted = await core(p), more = converted.refused
-    if (more.length === 0) return { converted, waiting: leadingTo(p, new Set(converted.gaps.map((g) => g.name))), gaps: converted.gaps.map((g) => ({ ...g, ...where(left.get(g.name)!), original: textOf(reader.nodes.get(g.name)) })), refused: [...new Map([...refused, ...converted.unfit].map((r) => [`${r.file}:${r.line}:${r.why}:${all ? r.within : ""}`, r])).values()], layers: read.layerOf, ...rest, library: bloodCode(bloodFiles(files), reader.natives) }
+    if (more.length === 0) return { converted, waiting: leadingTo(p, new Set(converted.gaps.map((g) => g.name))), gaps: converted.gaps.map((g) => ({ ...g, ...where(left.get(g.name)!), original: textOf(reader.nodes.get(g.name)) })), refused: [...new Map([...refused, ...converted.unfit].map((r) => [`${r.file}:${r.line}:${r.why}:${all ? r.within : ""}`, r])).values()], layers: read.layerOf, ...rest, library: bloodCode(bloodFiles(files), reader.natives, converted.reads) }
     const found = more.flatMap((r) => atCaller(r, p, own)), gone = new Map(found.map((r) => [r.within, r] as const).reverse()), names = new Set([...more.map((r) => r.within), ...gone.keys()])
     const open = new Map(p.functions.flatMap((f) => { const r = gone.get(f.name), x = r && leave(f, r); return x ? [[f.name, x] as const] : [] }))
     refused.push(...found.filter((r) => !open.has(r.within)))

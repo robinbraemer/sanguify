@@ -24,9 +24,9 @@ export const bloodFiles = (files: ReadonlyMap<string, string>): ReadonlyMap<stri
   const b = f.replace(/\.ts$/, ".blood")
   return fs.existsSync(b) ? [...fs.readFileSync(b, "utf8").matchAll(/^pub fn (\w+)/gm)].map((m) => [m[1]!, b] as const) : []
 }))
-/** The code a program needs of them: the files with `names`, and what those call in turn. */
-export const bloodCode = (known: ReadonlyMap<string, string>, names: ReadonlySet<string>): string => {
-  const files = new Set<string>()
+/** The code a program needs of them: the files with `names`, and what those call in turn. `reads` adds what reads JSON. */
+export const bloodCode = (known: ReadonlyMap<string, string>, names: ReadonlySet<string>, reads: boolean): string => {
+  const files = new Set<string>(reads ? [path.join(SHIPPED, "reader.blood")] : [])
   const add = (name: string): void => {
     const f = known.get(name)
     if (!f || files.has(f)) return
@@ -34,7 +34,7 @@ export const bloodCode = (known: ReadonlyMap<string, string>, names: ReadonlySet
     for (const m of fs.readFileSync(f, "utf8").matchAll(/\b(\w+)\(/g)) add(m[1]!)
   }
   names.forEach(add)
-  return files.size === 0 ? "" : `/// Functions of JavaScript that Blood doesn't have.\nnamespace library\n\n${[...files].sort().map((f) => fs.readFileSync(f, "utf8").trim()).join("\n\n")}\n`
+  return files.size === 0 ? "" : `/// What Blood itself doesn't have.\nnamespace library\n\n${[...files].sort().map((f) => fs.readFileSync(f, "utf8").trim()).join("\n\n")}\n`
 }
 
 /** `js/Array/at` and the folder it is in, for a file that is an entry. */

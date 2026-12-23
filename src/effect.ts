@@ -1,8 +1,9 @@
 // Reads what an Effect program means: running an effect is a direct call, its requirements are services.
 import ts from "typescript"
-import { Code, isLambda, type Lambda, type Ready } from "./code.ts"
+import { isLambda, type Lambda, type Ready } from "./code.ts"
 import type { Expr, Function, Handler, Layer, Operation, Param, Program, Refusal, Service, Type } from "./model.ts"
 import { elsewhere } from "./program.ts"
+import { Decoding } from "./schema.ts"
 import { Unsupported } from "./types.ts"
 
 const S = ts.SyntaxKind, F = ts.TypeFlags
@@ -30,7 +31,7 @@ const lower = (s: string | undefined): string | undefined => s && /^[A-Z]\w*$/.t
 interface Partial_ { readonly key: string; readonly more: ReadonlyArray<ts.Expression> }
 const isPartial = (x: object): x is Partial_ => "more" in x
 
-export class Reader extends Code {
+export class Reader extends Decoding {
   private functions = new Map<ts.Node, Function | Unsupported | string>()
   private layers = new Map<ts.Node, Layer | string>()
   private services = new Map<string, Service>()
@@ -101,9 +102,32 @@ export class Reader extends Code {
       return this.no(x, `effect from .${m}()`)
     }
     if (d && this.isGeneric(d)) return this.generic(d, x)
+    if (d && ts.isVariableDeclaration(d) && this.decoder(d.initializer)) return this.decode(x, this.need(d, x))
     if (d) { const args = this.arguments(this.checker.getResolvedSignature(x)!, x.arguments, x); return this.node(x, ty(), { Call: { name: this.need(d, x), args } }) }
+    if (this.decoder(x.expression)) return this.decode(x, this.needDecoder(this.strip(x.expression) as ts.CallExpression))
     return this.no(x, "effect from a computed function")
   }
+  /** `decode(text)` */
+  private decode(x: ts.CallExpression, name: string): Expr {
+    const [text, ...more] = x.arguments
+    if (!text || more.length > 0) return this.no(x, "decoding with options")
+    if (!this.isText(this.t(text))) return this.no(text, "decoding of a value that isn't text")
+    return this.node(x, this.type(this.success(x), x), { Call: { name, args: [this.value(text, this.t(text))] } })
+  }
+  /** The function for a decoder that stands where it is used. */
+  private needDecoder(n: ts.CallExpression): string {
+    const old = this.decoders.get(n)
+    if (old !== undefined) return old
+    const base = `decode${this.typeName(this.type(this.effectArgs(this.t(n).getCallSignatures()[0]!.getReturnType(), n)[0], n))}`
+    let name = base
+    for (let i = 2; this.names.has(name); i++) name = `${base}${i}`
+    this.names.add(name)
+    this.copies.push({ d: n, f: this.fresh(() => this.decoding(n, { name, file: this.nameOf(n.getSourceFile()), line: this.line(n), generic: null, public: false })) })
+    this.decoders.set(n, name)
+    return name
+  }
+  private decoders = new Map<ts.Node, string>()
+  private typeName(t: Type): string { return typeof t !== "object" ? t : "Named" in t ? t.Named.name : "List" in t ? `${this.typeName(t.List.of)}List` : Object.keys(t)[0]! }
   private runName(x: ts.Identifier | ts.PropertyAccessExpression): Expr {
     const s = this.meant(x), written = s && this.effects.get(s)
     if (written) return isReady(written) ? written.make() : this.run(written)
@@ -643,9 +667,12 @@ export class Reader extends Code {
 
   /** Reads with nothing known from the outside. */
   private fresh<A>(f: () => A): A {
-    const old = [this.vars, this.known, this.top, this.effects, this.aliases, this.stands, this.bound, this.site] as const
-    this.vars = new Map(); this.known = new Map(); this.top = true; this.effects = new Map(); this.aliases = new Map(); this.stands = new Map(); this.bound = new Map(); this.site = undefined
-    try { return f() } finally { [this.vars, this.known, this.top, this.effects, this.aliases, this.stands, this.bound, this.site] = old }
+    const old = [this.vars, this.known, this.top, this.effects, this.aliases, this.stands, this.bound, this.site, this.open] as const
+    this.open = new Map(); this.vars = new Map(); this.known = new Map(); this.top = true; this.effects = new Map(); this.aliases = new Map(); this.stands = new Map(); this.bound = new Map(); this.site = undefined
+    try {
+      const r = f(), [at] = this.open.values()
+      return at ? this.no(at, "the last case of a union whose other cases are ruled out somewhere else: ask for all of them in one place") : r
+    } finally { [this.vars, this.known, this.top, this.effects, this.aliases, this.stands, this.bound, this.site, this.open] = old }
   }
   /** The code of a function whose return type is `r`. */
   private body(n: ts.ArrowFunction | ts.FunctionExpression | ts.FunctionDeclaration, r: ts.Type): Expr {
@@ -681,6 +708,7 @@ export class Reader extends Code {
   }
   private functionOf(d: ts.FunctionDeclaration | ts.VariableDeclaration, name: string): Function {
     const init = ts.isVariableDeclaration(d) ? this.strip(d.initializer!) : undefined, wrapped = this.effectFn(init)
+    if (init && this.decoder(init)) return this.decoding(init as ts.CallExpression, { name, file: this.nameOf(d.getSourceFile()), line: this.line(d), generic: null, public: this.offers && d.getSourceFile() === this.files[0] && (ts.getCombinedModifierFlags(d) & ts.ModifierFlags.Export) !== 0 })
     const n = this.lambdaOf(d) ?? (ts.isFunctionDeclaration(d) ? d : wrapped ?? init!), at = { name, file: this.nameOf(d.getSourceFile()), line: this.line(d), generic: null, public: this.offers && d.getSourceFile() === this.files[0] && (ts.getCombinedModifierFlags(d) & ts.ModifierFlags.Export) !== 0 }
     if (!ts.isArrowFunction(n) && !ts.isFunctionExpression(n) && !ts.isFunctionDeclaration(n)) {
       const t = this.t(d.name!), effect = this.isEffect(n), row = this.row(t, n)
@@ -798,20 +826,20 @@ export class Reader extends Code {
       if ([...this.entries.values()].includes(d as ts.VariableDeclaration)) continue
       const id = d.name.text, init = ts.isVariableDeclaration(d) && d.initializer ? this.strip(d.initializer) : undefined, parts = init && this.layerParts(init)
       if (parts) guard(id, () => { this.layer(d as ts.VariableDeclaration, init, parts); layerOf.set((this.layers.get(d) as Layer).service, id) })
-      else if (ts.isFunctionDeclaration(d) || init && (isLambda(init) || this.effectFn(init))) guard(id, () => this.need(d, d))
+      else if (ts.isFunctionDeclaration(d) || init && (isLambda(init) || this.effectFn(init) || this.decoder(init))) guard(id, () => this.need(d, d))
     }
     // whoever writes a function gets what its original uses
     const others = [...this.functions].flatMap(([d, f]) => f instanceof Unsupported && !this.shared(d.getSourceFile()) ? [d] : [])
     for (const n of [...[...this.left.keys()].map((n) => this.nodes.get(n)!), ...leaves ? others : []]) for (const d of this.reached(undefined, [n])) if (this.isFunctionOf(d)) {
       // a value that can't be converted only matters to this function
-      if (ts.isVariableDeclaration(d) && !isLambda(this.strip(d.initializer!)) && !this.effectFn(d.initializer)) try { this.need(d, d) } catch (e) { if (!(e instanceof Unsupported)) throw e }
+      if (ts.isVariableDeclaration(d) && !isLambda(this.strip(d.initializer!)) && !this.effectFn(d.initializer) && !this.decoder(d.initializer)) try { this.need(d, d) } catch (e) { if (!(e instanceof Unsupported)) throw e }
       else guard(d.name!.getText(), () => this.need(d, d))
     }
     const place = (d: ts.Node) => this.shared(d.getSourceFile()) ? this.files.length : this.files.indexOf(d.getSourceFile())
     const order = [...[...this.functions].flatMap(([d, f]) => typeof f === "object" && !(f instanceof Unsupported) ? [{ d, f }] : []), ...this.copies].sort((a, b) => place(a.d) - place(b.d) || a.d.pos - b.d.pos).map((x) => x.f)
     const program: Program = {
       name, native, types: [...this.decls.values()], services: [...this.services.values()], layers: [...this.layers.values()].flatMap((l) => typeof l === "string" ? [] : [l]),
-      functions: main ? [...order, main] : order, written: [], next: this.next()
+      functions: main ? [...order, main] : order, readers: [...this.readers.values()], written: [], next: this.next()
     }
     return { program, refused: [...refused.values()], layerOf }
   }

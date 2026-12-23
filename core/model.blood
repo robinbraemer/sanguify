@@ -14,6 +14,8 @@ pub struct Program {
     pub services: Vec<Service>
     pub layers: Vec<Layer>
     pub functions: Vec<Function>
+    /// How records are read from JSON.
+    pub readers: Vec<Reader>
     /// Functions of the program that somebody wrote in Blood.
     pub written: Vec<Code>
     /// Ids from here on are free.
@@ -99,6 +101,59 @@ pub struct Arm { pub pattern: Pattern, pub body: Expr }
 
 @derive(std.Json, Eq)
 pub struct Handler { pub error: str, pub bind: Param, pub body: Expr }
+
+/// Reads the type `ty` from an object. A union has several cases, and the field `tag` says which one it is.
+@derive(std.Json, Eq)
+pub struct Reader { pub name: str, pub ty: Type, pub tag: Option<Tag>, pub cases: Vec<Fields> }
+
+/// `wrong` is said if no case has that name.
+@derive(std.Json, Eq)
+pub struct Tag { pub name: str, pub wrong: str }
+
+/// `before` is looked at and forgotten: a tag that is always the same.
+@derive(std.Json, Eq)
+pub struct Fields { pub name: str, pub before: Vec<Entry>, pub fields: Vec<Entry> }
+
+/// `missing` is said if the field isn't there. Without that it is optional.
+@derive(std.Json, Eq)
+pub struct Entry { pub name: str, pub missing: Option<str>, pub want: Want }
+
+/// What a value in JSON has to be, and what is said if it isn't. The checks run in order.
+@derive(std.Json, Eq)
+pub struct Want { pub what: What, pub wrong: str, pub checks: Vec<Check> }
+
+@derive(std.Json, Eq)
+pub enum What {
+    Text
+    Number
+    Bool
+    List { of: Want }
+    /// An object. With `only`, a field has to say that it is this one before anything else is looked at.
+    Read { reader: str, only: Option<Only> }
+    /// `null` says that there is none.
+    Maybe { of: Want }
+}
+
+@derive(std.Json, Eq)
+pub struct Only { pub name: str, pub text: str, pub wrong: str }
+
+/// All of `rules` have to be true.
+@derive(std.Json, Eq)
+pub struct Check { pub rules: Vec<Rule>, pub wrong: str }
+
+@derive(std.Json, Eq)
+pub enum Rule {
+    /// An integer that a float can hold exactly.
+    Whole
+    Finite
+    /// A number, compared with `to`.
+    Than { op: Op, to: str }
+    /// How long a list is, or a text in UTF-16 units.
+    Length { op: Op, to: str }
+    /// How many characters a text has.
+    Characters { op: Op, to: str }
+    OneOf { texts: Vec<str> }
+}
 
 /// Names a value that is only looked at.
 @derive(std.Json, Eq)
@@ -218,6 +273,8 @@ pub enum Kind {
     EachTogether { of: Expr, bind: Param, body: Expr, limit: Option<Expr> }
     /// The first one to end counts, with its value or its failure. The other is stopped.
     Race { first: Expr, second: Expr }
+    /// Reads `text` as JSON. If it is none, or not what is wanted, this fails with `error`, which has a `message`.
+    Decode { text: Expr, want: Want, invalid: str, error: str }
 }
 
 @derive(std.Json, Eq)
@@ -249,6 +306,8 @@ pub struct Converted {
     pub text: str
     /// Needs the package that writes floats the way JavaScript does.
     pub exact: bool
+    /// Needs what `library/reader.blood` has.
+    pub reads: bool
     pub refused: Vec<Refusal>
     pub types: Vec<TypeDecl>
     pub functions: Vec<Signature>

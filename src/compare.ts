@@ -7,6 +7,7 @@ import ts from "typescript"
 import type { Signature, Type, TypeDecl } from "./model.ts"
 import { convert, packageName, type Result, writePackage } from "./package.ts"
 import { functionsOf } from "./gaps.ts"
+import { JsonTexts } from "./json.ts"
 import { marked, type Place, sample, type Words, wordsOf } from "./branches.ts"
 import { type Answer, decode, encode, type Question } from "./oracle.ts"
 
@@ -33,13 +34,14 @@ interface Target { readonly name: string; readonly at: ts.Node & { readonly name
 class Inputs {
   rand = random(1)
   /** What the function at hand asks for. */
-  words: Words = { texts: [], numbers: [] }
+  words: Words = { texts: [], numbers: [], schemas: [] }
   private last = 0
   private readonly decls: ReadonlyMap<string, TypeDecl>
   private readonly names: ReadonlyMap<string, string>
   constructor(private readonly r: Result) {
     this.decls = new Map(r.converted.types.map((d) => [d.name, d]))
     this.names = new Map(r.converted.fields.map((f) => [f.name, f.blood]))
+    this.json = new JsonTexts(r.reader.jsonNodes, (n) => this.int(n), () => this.int(2) === 0 ? this.word() : this.pick(STRINGS))
   }
   /** What a field is called in Blood. */
   blood(field: string): string { return this.names.get(field) ?? field }
@@ -62,11 +64,12 @@ class Inputs {
   private items(s: Slot): Slot[] { const xs = (s.ty as { Tuple: { items: Type[] } }).Tuple.items; return this.types.args(s.t).map((t, i) => ({ t, ty: xs[i]! })) }
   private tagged(t: ts.Type) { const tag = this.types.tag(t); return tag ? { _tag: tag } : {} }
 
+  private readonly json: JsonTexts
   /** Special values of a type, derived from its shape. */
   specials(s: Slot, depth = 0): unknown[] {
     const one = (x: Slot) => this.specials(x, depth + 1), t = this.types.wide(s.t)
     if (s.ty === "Bool") return [false, true]
-    if (s.ty === "Text") return t.isUnion() || s.t.isUnion() && s.t.types.every((x) => x.isStringLiteral()) ? (s.t as ts.UnionType).types.map((x) => (x as ts.StringLiteralType).value) : s.t.isStringLiteral() ? [s.t.value] : STRINGS
+    if (s.ty === "Text") return t.isUnion() || s.t.isUnion() && s.t.types.every((x) => x.isStringLiteral()) ? (s.t as ts.UnionType).types.map((x) => (x as ts.StringLiteralType).value) : s.t.isStringLiteral() ? [s.t.value] : [...STRINGS, ...depth === 0 ? this.words.schemas.flatMap((i) => this.json.all(i)) : []]
     if (s.ty === "Unit" || s.ty === "Never") return [undefined]
     if (typeof s.ty !== "object") return []
     if ("Number" in s.ty) return s.ty.Number.slot === 1 ? FLOATS : INTS
@@ -91,7 +94,7 @@ class Inputs {
     if (typeof s.ty === "object" && "List" in s.ty && s.ty.List.of === "Text" && !this.inside(s).t.isUnion() && this.rand() < 0.4) return Array.from({ length: 1 + this.int(4) }, () => this.word())
     if (this.rand() < 0.15) return this.pick(this.specials(s, 1))
     if (s.ty === "Bool") return this.rand() < 0.5
-    if (s.ty === "Text") return s.t.isUnion() || s.t.isStringLiteral() ? this.pick(this.specials(s, 1)) : this.rand() < 0.5 ? this.rand() < 0.6 ? this.word() : this.phrase() : Array.from({ length: this.int(12) }, () => this.pick([..."abcxyzAB019 ,.-_äöß€😀"])).join("")
+    if (s.ty === "Text") return s.t.isUnion() || s.t.isStringLiteral() ? this.pick(this.specials(s, 1)) : this.words.schemas.length > 0 && this.rand() < 0.8 ? this.json.one(this.pick(this.words.schemas)) : this.rand() < 0.5 ? this.rand() < 0.6 ? this.word() : this.phrase() : Array.from({ length: this.int(12) }, () => this.pick([..."abcxyzAB019 ,.-_äöß€😀"])).join("")
     if (typeof s.ty !== "object") return undefined
     if ("Number" in s.ty) return s.ty.Number.slot === 1
       ? this.pick([() => this.rand() * 1000, () => (this.rand() - 0.5) * 10 ** (this.int(30) - 10), () => this.int(2000) / 4 - 100])()
@@ -204,7 +207,7 @@ class Inputs {
     }
     if ("Option" in ty) {
       const o = v as Option.Option<unknown> | undefined, plain = this.types.optional(s.t)
-      return (plain ? o === undefined : Option.isNone(o!)) ? ".None" : `.Some(${this.literal(plain ? o : (o as Option.Some<unknown>).value, this.inside(s))})`
+      return (plain ? o === undefined || o === null : Option.isNone(o!)) ? ".None" : `.Some(${this.literal(plain ? o : (o as Option.Some<unknown>).value, this.inside(s))})`
     }
     if ("List" in ty) return `[${(v as unknown[]).map((x) => this.literal(x, this.inside(s))).join(", ")}]`
     if ("Tuple" in ty) return `(${this.items(s).map((x, i) => this.literal((v as unknown[])[i], x)).join(", ")})`
@@ -227,7 +230,7 @@ class Inputs {
       const t = this.types.checker.getTypeAtLocation(d.name!), s = t.getCallSignatures()[0]
       if (s?.typeParameters || !s && this.types.kind(t) !== "Effect" && !byHand.has(signature.blood)) return [] // a plain value
       const r = s?.getReturnType() ?? t, effect = this.types.kind(r) === "Effect", [A, E] = effect ? this.types.effectArgs(r, d) : [r, undefined]
-      const params = (s ? this.types.parameters(s, d) : []).map((p, i) => ({ t: p.type, ...signature.params[i]! }))
+      const params = (s ? this.types.parameters(s, d) : []).slice(0, signature.params.length).map((p, i) => ({ t: p.type, ...signature.params[i]! }))
       return [{ name, at: d, value: !s, blood: signature.blood, params, result: { t: A, ty: signature.result }, effect, errors: E ? this.types.errors(E, d) : [], signature }]
     })
   }
@@ -317,7 +320,7 @@ export const compare = async (file: string, dir: string, { cases = 300, seed = 1
     if (t.signature.prints) { skipped.push([t.name, "prints instead of returning"]); continue }
     if (t.params.some((p) => typeof p.ty === "object" && "Code" in p.ty)) { skipped.push([t.name, "takes a function or an effect"]); continue }
     try {
-      inputs.words = wordsOf(t.at, r.reader.checker, (f) => r.files.includes(f))
+      inputs.words = wordsOf(t.at, r.reader.checker, (f) => r.files.includes(f), (n) => r.reader.jsonOf(n))
       const ps = t.params, list: Case[] = [], cols = ps.map((p) => inputs.specials(p)), all: Array<{ args: unknown[]; extreme: boolean }> = []
       const add = (i: number, v: unknown, extreme: boolean) => all.push({ args: ps.map((p, j) => j === i ? v : inputs.value(p)), extreme })
       cols.forEach((col, i) => { for (const v of col) add(i, v, false) })

@@ -89,6 +89,7 @@ priv fn Expr.errors_in(e: Expr, p: Program, w: World, mut out: Set<str>) {
         .Call { name, .. } => { for x in w.function(p, name).fails { let _ = out.insert(x.clone()) } }
         .Operation { service, name, .. } => { for x in w.operation(p, service, name).fails { let _ = out.insert(x.clone()) } }
         .Run { id, .. } => { if w.binds.lookup(id) is .Some(.Code { errors, .. }) { for x in errors { let _ = out.insert(x.clone()) } } }
+        .Decode { error, .. } => { let _ = out.insert(error.clone()) }
         .Fail { error } => { if error.ty is .Named(name) { let _ = out.insert(name.clone()) } }
         _ => {}
     }

@@ -147,6 +147,31 @@ const a = (xs: ReadonlyArray<number>, n: number): boolean => twice(n, (x) => xs.
 Effect.runPromise(Console.log(\`\${a([1], 2)}\`))\n`))
 todo.push(() => expect("a step that would be left out", "`continue` in a for loop", `${HEAD}const a = (n: number): number => { let s = 0; for (let i = n; i > 0; i--) { if (i % 3 === 0) continue; s += i } return s }\nEffect.runPromise(Console.log(\`\${a(5)}\`))\n`))
 todo.push(() => expect("a loop without an end", "without all of its three parts", `${HEAD}const a = (n: number): number => { for (let i = 0; ; i++) if (i * i > n) return i }\nEffect.runPromise(Console.log(\`\${a(5)}\`))\n`))
+// what a schema asks for and Blood wouldn't check
+const schemas: Record<string, [reason: string, schema: string, rest?: string]> = {
+  "a check of its own": ["a check of its own", "Schema.Struct({ a: Schema.String.check(Schema.makeFilter((s) => s.length > 2)) })"],
+  "a check over all fields": ["a check of its own", "Schema.Struct({ a: Schema.Number, b: Schema.Number }).check(Schema.makeFilter((x) => x.a < x.b))"],
+  "pattern": ["the check isPattern", "Schema.String.check(Schema.isPattern(/a/))"],
+  "isInt too late": ["put isInt first", "Schema.Number.check(Schema.isGreaterThan(1), Schema.isInt())"],
+  "another value": ["turns its value into another", "Schema.Struct({ a: Schema.NumberFromString })"],
+  "a default": ["turns its value into another", "Schema.Struct({ a: Schema.String.pipe(Schema.withDecodingDefaultKey(Effect.succeed(\"x\"))) })"],
+  "tuple": ["a tuple", "Schema.Tuple([Schema.String, Schema.Number])"],
+  "any keys": ["type { readonly [x: string]: number; }", "Schema.Struct({ a: Schema.Record(Schema.String, Schema.Number) })"],
+  "text or number": ["union string | number", "Schema.Union([Schema.String, Schema.Number])"],
+  "two fixed fields or null": ["several fixed fields", "Schema.NullOr(Schema.TaggedStruct(\"A\", { a: Schema.Literal(\"b\") }))"],
+  "two tags": ["told apart by _tag alone", "Schema.Struct({ x: U })", "const U = Schema.Union([Schema.TaggedStruct(\"A\", { k: Schema.Literal(\"k\") }), Schema.TaggedStruct(\"B\", { k: Schema.String })])\ntype U = typeof U.Type"],
+  "JSON in JSON": ["JSON inside of JSON", "Schema.Struct({ a: Schema.fromJsonString(Schema.Struct({ b: Schema.Number })) })"],
+  "a program that doesn't start": ["the program doesn't start: error: no database", "Schema.String", "const db = (() => { throw new Error(\"no database\") })()"]
+}
+const decodes: Record<string, [reason: string, body: string]> = {
+  "options": ["decoding with options", "Schema.decodeUnknownEffect(Schema.fromJsonString(S), { errors: \"all\" })(text)"],
+  "options at the call": ["decoding with options", "decode(text, { errors: \"all\" })"],
+  "a value": ["put `Schema.fromJsonString(..)`", "Schema.decodeUnknownEffect(S)(text)"],
+  "a schema of a function": ["made from values of the function around it", "Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.String.check(Schema.isMinLength(text.length))))(text)"]
+}
+const schema = (name: string, reason: string, s: string, f: string, rest = "") => todo.push(() => expect(`schema: ${name}`, reason, `import { Effect, Schema } from "effect"\n${rest}\nconst S = ${s}\nconst decode = Schema.decodeUnknownEffect(Schema.fromJsonString(S))\nexport const f = (text: string) => ${f}\n`))
+for (const [name, [reason, s, rest]] of Object.entries(schemas)) schema(name, reason, s, "decode(text)", rest)
+for (const [name, [reason, body]] of Object.entries(decodes)) schema(name, reason, "Schema.Struct({ a: Schema.Number })", body)
 for (const f of todo) await f()
 const all = todo.length
 console.log(`refusals: ${all - bad} of ${all} as expected`)

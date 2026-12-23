@@ -56,7 +56,7 @@ Look out for what the two languages count differently. JavaScript measures text 
 
 ## When it can't be an entry
 
-An entry can only use types that transfuse knows. For functions around `Stream`, `Schema`, fibers or promises the converter itself has to learn something first, which [AGENTS.md](AGENTS.md) explains. Please open an issue with a small example.
+An entry can only use types that transfuse knows. For functions around `Stream`, fibers or promises the converter itself has to learn something first, which [AGENTS.md](AGENTS.md) explains. Please open an issue with a small example.
 
 ## Sharing it
 

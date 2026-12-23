@@ -201,7 +201,13 @@ export class Types {
     const a = this.args(t), b = is.isUnion() && this.kind(is) === "Effect" ? this.effectArgs(is, this.files[0]!) : this.args(is)
     a.forEach((x, i) => { if (b[i]) this.learn(x, b[i]!, into) })
   }
-  t(n: ts.Node): ts.Type { return this.wide(this.checker.getTypeAtLocation(n)) }
+  t(n: ts.Node): ts.Type {
+    const t = this.wide(this.checker.getTypeAtLocation(n))
+    if (!t.isUnion() || !ts.isIdentifier(n) && !ts.isPropertyAccessExpression(n) || !t.types.every((x) => this.tag(x))) return t
+    // some cases of a union are ruled out by now, but it is still that union
+    const s = this.sym(ts.isIdentifier(n) ? n : n.name), whole = s && this.wide(this.checker.getTypeOfSymbol(s))
+    return whole?.isUnion() && whole.types.length > t.types.length && whole.types.every((x) => this.tag(x)) && t.types.every((x) => whole.types.includes(x)) ? whole : t
+  }
   kind(t0: ts.Type): string {
     const t = this.actual(t0)
     const names = (x: ts.Type) => x.aliasSymbol?.name ?? x.symbol?.name ?? ""
@@ -237,7 +243,11 @@ export class Types {
   isBool(t0: ts.Type): boolean { const t = this.actual(t0); return (t.flags & F.BooleanLike) !== 0 || (t.isUnion() && t.types.every((x) => x.flags & F.BooleanLike)) }
 
   private isError(t: ts.Type): boolean { return !!t.getProperty("_tag") && !!t.getProperty("stack") }
+  /** What decoding fails with. Only its message has a counterpart. */
+  private isSchemaError(t: ts.Type): boolean { const d = t.symbol?.name === "SchemaError" ? t.symbol.declarations?.[0] : undefined; return !!d && moduleOf(d.getSourceFile()) === "Schema" }
+  protected schemaName(_: ts.Type): string | undefined { return undefined }
   fields(t: ts.Type): ts.Symbol[] {
+    if (this.isSchemaError(t)) return [t.getProperty("message")!]
     const err = this.isError(t)
     const own = (p: ts.Symbol) => { const d = p.declarations?.[0]; return !!d && this.inFiles(d) && !ts.isClassDeclaration(d) }
     return this.checker.getPropertiesOfType(t).filter((p) => p.name !== "_tag" && !p.name.startsWith("__@") && !(err && !own(p)))
@@ -295,11 +305,11 @@ export class Types {
     const old = this.shapes.get(t)
     if (old !== undefined) return old
     const d = t.symbol?.declarations?.[0]
-    if (!this.isPlain(t) && d && !this.inFiles(d)) return this.no(at, `type ${this.show(t)} of a library`)
-    if (d && ts.isClassDeclaration(d) && d.members.length > 0) return this.no(at, "class with members")
+    if (!this.isPlain(t) && d && !this.inFiles(d) && !this.isSchemaError(t)) return this.no(at, `type ${this.show(t)} of a library`)
+    if (d && ts.isClassDeclaration(d) && d.members.length > 0 && !this.isSchemaError(t)) return this.no(at, "class with members")
     const own = (s: ts.Symbol | undefined) => s && !s.name.startsWith("__") && s.declarations?.some((d) => this.inFiles(d)) ? s.name : undefined
     const parts = this.fields(t).map((p) => p.name.split(/[^A-Za-z0-9]+/).map((w) => w.slice(0, 1).toUpperCase() + w.slice(1)).join(""))
-    const base = own(t.aliasSymbol) ?? own(t.symbol) ?? this.alias(t) ?? "Record" + (parts.length > 4 ? [...parts.slice(0, 3), "And", parts.length - 3] : parts).join("")
+    const base = own(t.aliasSymbol) ?? own(t.symbol) ?? (this.isSchemaError(t) ? "SchemaError" : undefined) ?? this.alias(t) ?? this.schemaName(t) ?? "Record" + (parts.length > 4 ? [...parts.slice(0, 3), "And", parts.length - 3] : parts).join("")
     return this.shape(t, base, (name) => ({ name, union: false, cases: [{ name, fields: this.members(t, at) }] }))
   }
   /** An object type the checker has worked out, such as `Readonly<Record<"a" | "b", number>>`: only fields with names. */

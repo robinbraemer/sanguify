@@ -12,11 +12,13 @@ export const callsOf = (v: unknown, name: string, line = 0): ReadonlyArray<numbe
 }
 
 /** What a piece of the model mentions. */
-const mentions = (v: unknown, see: (kind: "call" | "layer" | "type" | "service", name: string) => void): void => {
+const mentions = (v: unknown, see: (kind: "call" | "layer" | "type" | "service" | "reader", name: string) => void): void => {
   if (Array.isArray(v)) return v.forEach((x) => mentions(x, see))
   if (typeof v !== "object" || v === null) return
   for (const [k, x] of Object.entries(v)) {
-    const y = x as { name?: string; service?: string; layers?: string[] }
+    const y = x as { name?: string; service?: string; layers?: string[]; reader?: string; error?: string }
+    if (k === "Read") see("reader", y.reader!)
+    if (k === "Decode") see("type", y.error!)
     if (k === "Call") see("call", y.name!)
     if (k === "Named") see("type", y.name!.split(".")[0]!)
     if (k === "Operation") see("service", y.service!)
@@ -50,13 +52,14 @@ export const complete = (p: Program, leave: (f: Function, missing: string) => Fu
     if (f.length === functions.length && f.every((x, i) => x === functions[i]) && l.length === layers.length) break
     functions = f; layers = l
   }
-  const types = new Set<string>(), services = new Set<string>(layers.map((l) => l.service)), see = (v: unknown): void => mentions(v, (k, n) => {
+  const types = new Set<string>(), readers = new Set<string>(), services = new Set<string>(layers.map((l) => l.service)), see = (v: unknown): void => mentions(v, (k, n) => {
     if (k === "service") services.add(n)
+    if (k === "reader" && !readers.has(n)) { readers.add(n); see(p.readers.find((r) => r.name === n)) }
     if (k !== "type" || types.has(n)) return
     types.add(n)
     see(p.types.find((t) => t.name === n))
   })
   see(functions); see(layers)
   for (const s of p.services) if (services.has(s.name)) see(s)
-  return { ...p, functions, layers, types: p.types.filter((t) => types.has(t.name)), services: p.services.filter((s) => services.has(s.name)) }
+  return { ...p, functions, layers, readers: p.readers.filter((r) => readers.has(r.name)), types: p.types.filter((t) => types.has(t.name)), services: p.services.filter((s) => services.has(s.name)) }
 }

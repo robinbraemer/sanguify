@@ -8,6 +8,8 @@ export const encode = (v: unknown): unknown => {
   if (Option.isOption(v)) return Option.isNone(v) ? { $: "none" } : { $: "some", v: encode(v.value) }
   if (Array.isArray(v)) return v.map(encode)
   if (typeof v === "object" && v !== null) {
+    // how decoding failed is a tree of its own, and only its message has a counterpart
+    if ("_tag" in v && v._tag === "SchemaError" && "issue" in v) return { _tag: v._tag, message: (v as unknown as Error).message }
     const o: Record<string, unknown> = {}
     for (const k of Object.keys(v)) o[k] = encode((v as Record<string, unknown>)[k])
     if ("_tag" in v) o["_tag"] = v._tag

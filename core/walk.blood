@@ -172,6 +172,7 @@ pub fn each_child(e: Expr, f: |Expr| -> ()) {
             f(body)
         }
         .Race { first, second } => { f(first); f(second) }
+        .Decode { text, .. } => { f(text) }
     }
 }
 

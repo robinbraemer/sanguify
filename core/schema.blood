@@ -1,0 +1,187 @@
+/// Writes the functions that read values from JSON. `library/reader.blood` has what they call.
+namespace core
+
+pub const READER: str = "library.Reader"
+const VALUE: str = "std.json.Value"
+const MISFIT: str = "library.Misfit"
+
+/// `r.what(args)?`
+priv fn ask(r: u64, what: str, args: Vec<Out>) -> Out { .Pass(.Method { of: name(r), name: what.clone(), args: args.clone() }) }
+/// The same, with the message only if it isn't the usual one.
+priv fn ask_for(r: u64, what: str, v: Out, wrong: str, usual: str) -> Out {
+    if wrong == usual { ask(r, what, one(v)) } else { ask(r, "${what}_or", [v.clone(), quoted(wrong)]) }
+}
+priv fn quoted(text: str) -> Out { .Text([.Words(text.clone())]) }
+
+/// Reads `v` as a `t`, and checks it.
+priv fn Writer.read(c: Writer, mut f: Work, w: Want, t: Type, v: Out, r: u64) -> Out {
+    let whole = w.is_whole()
+    let (out, checked): (Out, u64) = match w.what {
+        .Text => match w.one_of() {
+            .Some(texts) => {
+                let args: Vec<Out> = [v.clone(), .List([quoted(x) for x in texts])]
+                let usual = [std.json.encode(x) for x in texts]
+                if w.wrong == "Expected ${std.text.join(usual, " | ")}" { (ask(r, "one_of", args), 1) } else {
+                    args.push(quoted(w.wrong))
+                    (ask(r, "one_of_or", args), 1)
+                }
+            }
+            .None => (ask_for(r, "text", v, w.wrong, "Expected string"), 0),
+        },
+        .Bool => (ask_for(r, "flag", v, w.wrong, "Expected boolean"), 0),
+        .Number if whole => {
+            let said = w.checks[0].wrong.clone()
+            (if w.wrong == "Expected number" && said == "Expected an integer" { ask(r, "whole", one(v)) } else { ask(r, "whole_or", [v.clone(), quoted(w.wrong), quoted(said)]) }, 1)
+        }
+        .Number => (ask_for(r, "number", v, w.wrong, "Expected number"), 0),
+        .List { of } => {
+            let x = f.fresh("x")
+            let inside: Type = if t is .List(i) { i.clone() } else { .Unit }
+            let all: Out = .Each { item: c.read(mut f, of, inside, name(x), r), id: x, of: ask_for(r, "items", v, w.wrong, "Expected array"), filter: .None }
+            (.Method { of: name(r), name: "end", args: one(all) }, 0)
+        }
+        .Read { reader, only } => {
+            let object = if only is .Some(o) {
+                // what isn't even an object can have a message of its own
+                let given = if o.wrong == w.wrong { v.clone() } else { ask_for(r, "object", v, w.wrong, "Expected object") }
+                ask(r, "tagged", [given, quoted(o.name), quoted(o.text), quoted(o.wrong)])
+            } else { ask_for(r, "object", v, w.wrong, "Expected object") }
+            (.Pass(.Call { name: c.names.lookup("read $reader") ?? "", args: [object, .Before { word: "mut ", of: name(r) }] }), 0)
+        }
+        .Maybe { of } => {
+            let x = f.fresh("x")
+            let inside: Type = if t is .Option(i) { i.clone() } else { .Unit }
+            let is: Out = .Is { of: .Method { of: name(r), name: "unless_null", args: one(v) }, pattern: .One { name: ".Some", id: x } }
+            (.If { cond: is, yes: one(.Call { name: ".Some", args: one(c.read(mut f, of, inside, name(x), r)) }), no: one(word(".None")) }, 0)
+        }
+    }
+    for i in checked..w.checks.len() {
+        let x = f.fresh("x")
+        let all: Option<Out> = .None
+        for rule in w.checks[i].rules {
+            if whole && rule is .Finite { continue }
+            let one = rule_text(rule, t, x, whole)
+            all = .Some(if all is .Some(before) { .Binary { op: "&&", left: before.clone(), right: one } } else { one })
+        }
+        if all is .Some(cond) { out = ask(r, "check", [out, .Closure { takes: "", ids: [x], steps: one(cond) }, quoted(w.checks[i].wrong)]) }
+    }
+    if whole && c.n.float_type(t) { .Method { of: out, name: "to_f64", args: [] } } else { out }
+}
+
+/// Has it to be an integer? That is always the first check.
+priv fn Want.is_whole(w: Want) -> bool { w.what is .Number && w.checks.len() > 0 && w.checks[0].rules.any({ x => x is .Whole }) }
+/// The texts it can be, if whatever is wrong with it is said in the same way.
+priv fn Want.one_of(w: Want) -> Option<Vec<str>> {
+    if w.checks.len() > 0 && w.checks[0].wrong == w.wrong && w.checks[0].rules[0] is .OneOf(texts) { .Some(texts.clone()) } else { .None }
+}
+
+/// What `x` has to be. `integer`: it is an `i64`.
+priv fn rule_text(rule: Rule, t: Type, x: u64, integer: bool) -> Out {
+    match rule {
+        .Whole => word("true"),
+        .Finite => .Method { of: name(x), name: "is_finite", args: [] },
+        .Than { op, to } => {
+            let plain = whole(to)
+            let left: Out = if integer && !plain { .Method { of: name(x), name: "to_f64", args: [] } } else { name(x) }
+            .Binary { op: sign(op), left: left, right: digits(if integer || !plain { to.clone() } else { "$to.0" }) }
+        }
+        .Length { op, to } => {
+            let least = op is .GreaterEqual && to == "1"
+            if t is .Text && least { return .Binary { op: "!=", left: name(x), right: quoted("") } }
+            let size: Out = if t is .Text { .Call { name: "library.text_length", args: one(name(x)) } } else { .Method { of: name(x), name: "len", args: [] } }
+            .Binary { op: if least { ">" } else { sign(op) }, left: size, right: digits(if least { "0" } else { to }) }
+        }
+        .Characters { op, to } => .Binary { op: sign(op), left: .Call { name: "std.text.char_count", args: one(name(x)) }, right: digits(to) },
+        .OneOf { texts } => {
+            let out: Out = .Binary { op: "==", left: name(x), right: quoted(texts[0]) }
+            for i in 1..texts.len() { out = .Binary { op: "||", left: out, right: .Binary { op: "==", left: name(x), right: quoted(texts[i]) } } }
+            out
+        }
+    }
+}
+
+/// `read_user(v, mut r)`, where `v` is known to be an object.
+pub fn Writer.reader_text(c: Writer, x: Reader, next: u64) -> str {
+    let nothing = Expr { id: 0, line: 0, ty: .Unit, kind: .Unit }
+    let f = c.work(Function { name: x.name.clone(), file: "", line: 0, params: [], result: .Unit, fails: [], needs: [], body: nothing, constant: false, public: false, generic: .None }, "", next)
+    let v = f.fresh("v")
+    let r = f.fresh("r")
+    let steps = if x.tag is .Some(tag) {
+        let arms = [Way { pattern: .Plain { name: "\"${k.name}\"" }, guard: .None, steps: c.case(mut f, x, k, v, r) } for k in x.cases]
+        arms.push(Way { pattern: .Any, guard: .None, steps: one(.Leave { word: "fail", value: .Some(.Method { of: name(r), name: "misfit", args: one(quoted(tag.wrong)) }) }) })
+        one(.Match { of: .Method { of: name(r), name: "tag", args: [name(v), quoted(tag.name)] }, arms: arms })
+    } else { c.case(mut f, x, x.cases[0], v, r) }
+    let page = Page { names: Names.of(f.wanted, [v, r], steps) }
+    "fn ${c.names.lookup("read ${x.name}") ?? ""}(${page.names.get(v)}: $VALUE, mut ${page.names.get(r)}: $READER) -> ${c.ty(x.ty)} fails { $MISFIT } {\n${page.lines(steps, 1)}}\n"
+}
+
+/// Reads one kind of object.
+priv fn Writer.case(c: Writer, mut f: Work, x: Reader, k: Fields, v: u64, r: u64) -> Vec<Out> {
+    let of = if x.ty is .Named(n) { n.clone() } else { "" }
+    let path = if k.name == "" { of.clone() } else { "$of.${k.name}" }
+    let steps: Vec<Out> = [.Drop(c.read(mut f, e.want, .Text, field_of(e, v, r), r)) for e in k.before]
+    let fields: Vec<(str, Out)> = []
+    for e in k.fields {
+        let ty = member(c.w.fields(c.p, of, k.name), e.name)
+        if e.missing is .Some(_) {
+            fields.push((snake(e.name), c.read(mut f, e.want, ty, field_of(e, v, r), r)))
+            continue
+        }
+        let x = f.fresh("x")
+        let is: Out = .Is { of: .Method { of: name(r), name: "optional", args: [name(v), quoted(e.name)] }, pattern: .One { name: ".Some", id: x } }
+        let there: Out = match (e.want.what, ty) {
+            // missing and `null` are the same
+            (.Maybe(_), _) => c.read(mut f, e.want, ty, name(x), r),
+            (_, .Option(inside)) => .Call { name: ".Some", args: one(c.read(mut f, e.want, inside, name(x), r)) },
+            _ => word(".None"),
+        }
+        fields.push((snake(e.name), .If { cond: is, yes: one(there), no: one(word(".None")) }))
+    }
+    steps.push(.Method { of: name(r), name: "done", args: one(.Record { name: path, fields: fields, base: .None }) })
+    steps
+}
+
+/// `r.field(v, "name")?`
+priv fn field_of(e: Entry, v: u64, r: u64) -> Out {
+    let args: Vec<Out> = [name(v), quoted(e.name)]
+    if e.missing is .Some(missing) && missing != "Missing key" {
+        args.push(quoted(missing))
+        return ask(r, "field_or", args)
+    }
+    ask(r, "field", args)
+}
+
+/// Reads JSON from `text`, or fails with `error`.
+pub fn Writer.decode(c: Writer, mut f: Work, e: Expr) -> Vec<Out> {
+    if e.kind is .Decode { text, want, invalid, error } {
+        f.reads = true
+        let r = f.fresh("r")
+        let message = f.fresh("message")
+        let given = c.bare(mut f, text, .Text)
+        let json = if invalid == "Expected a valid JSON string" { ask(r, "json", one(given)) } else { ask(r, "json_or", [given, quoted(invalid)]) }
+        let body: Vec<Out> = [.Let { id: r, ty: "", value: word("$READER.new()") }, c.read(mut f, want, e.ty, json, r)]
+        let failed: Out = .Leave { word: "fail", value: .Some(.Record { name: error.clone(), fields: [("message", name(message))], base: .None }) }
+        return one(.Catch { body: body, arms: [Way { pattern: .Fields { name: MISFIT.clone(), binds: [("message", message)], more: false }, guard: .None, steps: one(failed) }] })
+    }
+    []
+}
+
+/// A number may be a fraction unless it has to be whole.
+pub fn Numbers.wants(mut n: Numbers, w: Want, t: Type) {
+    match (w.what, t) {
+        (.Number, _) => { if !w.is_whole() { n.mark_type(t) } }
+        (.List { of }, .List(inside)) => { n.wants(of, inside) }
+        (.Maybe { of }, .Option(inside)) => { n.wants(of, inside) }
+        _ => {}
+    }
+}
+pub fn Numbers.reads(mut n: Numbers, p: Program, w: World, x: Reader) {
+    if x.ty is .Named(of) {
+        for k in x.cases {
+            for e in k.fields {
+                let ty = member(w.fields(p, of, k.name), e.name)
+                n.wants(e.want, if e.missing is .None && !(e.want.what is .Maybe(_)) && ty is .Option(i) { i.clone() } else { ty })
+            }
+        }
+    }
+}

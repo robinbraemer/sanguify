@@ -27,6 +27,10 @@ const say = (h: Hit): string => `${h.kind}${h.at}${h.note ?? "-"}`
 type Tree = { readonly _tag: "Leaf"; readonly n: number } | { readonly _tag: "Pair"; readonly a: number; readonly b: number }
 const chosen = (t: Tree): number => t._tag === "Leaf" ? t.n : t.a + t.b
 const maybe = (t: Tree | undefined): number => t === undefined ? 0 : t._tag === "Pair" ? t.a + t.b : t.n
+type Way = { readonly _tag: "Walk" } | { readonly _tag: "Ride"; readonly stops: number } | { readonly _tag: "Fly"; readonly from: string }
+const third = (w: Way): number => w._tag === "Walk" ? 0 : w._tag === "Ride" ? w.stops : w.from.length
+const left = (w: { readonly way: Way }): number => { if (w.way._tag === "Fly") return 1; if (w.way._tag === "Ride") return w.way.stops; return -1 }
+const apart = (w: Way, n: number): number => { if (w._tag === "Fly") return 1; if (n > 3) return n; if (w._tag === "Ride") return w.stops; return -1 }
 const early = (t: Tree): number => { if (t._tag === "Leaf") return t.n * 2; const s = t.a + t.b; return s + 1 }
 const steps = (t: Tree | undefined): number => { if (t === undefined) return 0; if (t._tag !== "Pair") return t.n; return t.a - t.b }
 const loop = (ts: ReadonlyArray<Tree>): number => { let sum = 0; for (const t of ts) { if (t._tag === "Leaf") { sum += t.n; continue } sum -= t.a } return sum }

@@ -12,7 +12,7 @@ pub fn convert(given: Program) -> Converted {
     let c = Writer { p: p.clone(), n: Numbers.decide(p, w), s: Sharing.of(p, w), names: Map.new(), inline: inlined(p, w), w: w }
     c.names = c.all_names()
     let extras = Extras.of(c)
-    let out = Converted { text: "namespace ${p.name}\n", exact: false, refused: [], types: [c.decl(d) for d in p.types], functions: [], gaps: [], unfit: [], fields: [] }
+    let out = Converted { text: "namespace ${p.name}\n", exact: false, reads: false, refused: [], types: [c.decl(d) for d in p.types], functions: [], gaps: [], unfit: [], fields: [] }
     let positions = false
     for d in p.types { for x in d.cases { for m in x.fields { out.fields.push(Renamed { name: m.name.clone(), blood: snake(m.name) }) } } }
     // where a function starts to number its own variables
@@ -38,6 +38,7 @@ pub fn convert(given: Program) -> Converted {
             fails: f.fails.clone(), needs: f.needs.clone(), prints: needs.contains(STDIO),
         })
     }
+    for x in p.readers { out.text.push("\n${c.reader_text(x, next)}") }
     if positions {
         out.text.push("\n/// Behind every list if `x` is no position, because nothing is there.\nfn $POSITION(x: f64) -> u64 { if x >= 0.0 && x.floor() == x { x.to_u64() } else { std.u64.MAX } }\n")
     }
@@ -77,6 +78,17 @@ priv fn Writer.all_names(c: Writer) -> Map<str, str> {
         let _ = used.insert(name.clone())
         if key != "" { copies.insert(key, name.clone()) }
         out.insert(f.name.clone(), name)
+    }
+    for x in c.p.readers {
+        let base = "read_${snake(x.name)}"
+        let name = base.clone()
+        let i: u64 = 1
+        while used.contains(name) {
+            i += 1
+            name = "$base$i"
+        }
+        let _ = used.insert(name.clone())
+        out.insert("read ${x.name}", name)
     }
     out
 }
@@ -165,6 +177,7 @@ priv fn Writer.function_text(c: Writer, f: Function, within: str, depth: u64, ma
     } else { c.steps(mut work, f.body, goal) }
     for r in work.refused { out.refused.push(r.clone()) }
     if work.exact { out.exact = true }
+    if work.reads { out.reads = true }
     if work.positions { positions = true }
     let page = Page { names: Names.of(work.wanted, [x.id for x in f.params], steps) }
     let params = ["${if changes(f, x.id) { "mut " } else { "" }}${page.names.get(x.id)}: ${c.ty(x.ty)}" for x in f.params]

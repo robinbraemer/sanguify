@@ -1,0 +1,142 @@
+/// Goes through a JSON value and knows where it is.
+/// What was read last stays the place until something else is read, so that a check can still name it.
+pub struct Reader { path: Vec<Step>, read: bool }
+
+/// A value that isn't what it has to be, and where it is.
+@derive(Eq)
+pub struct Misfit { message: str }
+
+@derive(Eq)
+enum Step { Key { name: str }, Item { at: u64 } }
+
+pub fn Reader.new() -> Reader { Reader { path: [], read: false } }
+
+pub fn Reader.misfit(r: Reader, wrong: str) -> Misfit {
+    let at = ""
+    for s in r.path {
+        match s {
+            .Key { name } => at.push("[${std.json.encode(name)}]"),
+            .Item { at: i } => at.push("[$i]"),
+        }
+    }
+    Misfit { message: if at == "" { wrong.clone() } else { "$wrong\n  at $at" } }
+}
+
+/// Leaves what was read last: the next element of a list, or the object around a field.
+fn Reader.leave(mut r: Reader) {
+    if r.read && r.path.len() > 0 {
+        let last = r.path.pop() ?? .Item { at: 0 }
+        if last is .Item { at } { r.path.push(.Item { at: at + 1 }) }
+    }
+    r.read = false
+}
+
+/// `x` is read.
+pub fn Reader.done<T>(mut r: Reader, move x: T) -> T {
+    r.leave()
+    r.read = true
+    x
+}
+
+/// All elements of a list are read.
+pub fn Reader.end<T>(mut r: Reader, move x: T) -> T {
+    r.leave()
+    let _ = r.path.pop() ?? .Item { at: 0 }
+    r.read = true
+    x
+}
+
+/// What was read last has to be `ok` as well.
+@inline
+pub fn Reader.check<T>(r: Reader, move x: T, ok: fn(T) -> bool, wrong: str) -> T fails { Misfit } {
+    if !ok(x) { fail r.misfit(wrong) }
+    x
+}
+
+pub fn Reader.json(r: Reader, text: str) -> std.json.Value fails { Misfit } { r.json_or(text, "Expected a valid JSON string")? }
+pub fn Reader.json_or(r: Reader, text: str, wrong: str) -> std.json.Value fails { Misfit } { std.json.Value.parse(text) catch { _ => fail r.misfit(wrong) } }
+
+pub fn Reader.text(mut r: Reader, v: std.json.Value) -> str fails { Misfit } { r.text_or(v, "Expected string")? }
+pub fn Reader.text_or(mut r: Reader, v: std.json.Value, wrong: str) -> str fails { Misfit } {
+    r.leave()
+    if v is .Str { value } { r.done(value.clone()) } else { fail r.misfit(wrong) }
+}
+
+/// One of a few texts.
+pub fn Reader.one_of(mut r: Reader, v: std.json.Value, texts: [str]) -> str fails { Misfit } {
+    let all = [std.json.encode(t) for t in texts]
+    r.one_of_or(v, texts, "Expected ${std.text.join(all, " | ")}")?
+}
+pub fn Reader.one_of_or(mut r: Reader, v: std.json.Value, texts: [str], wrong: str) -> str fails { Misfit } {
+    let x = r.text_or(v, wrong)?
+    if texts.any({ t => t == x }) { x } else { fail r.misfit(wrong) }
+}
+
+pub fn Reader.flag(mut r: Reader, v: std.json.Value) -> bool fails { Misfit } { r.flag_or(v, "Expected boolean")? }
+pub fn Reader.flag_or(mut r: Reader, v: std.json.Value, wrong: str) -> bool fails { Misfit } {
+    r.leave()
+    if v is .Bool { value } { r.done(value) } else { fail r.misfit(wrong) }
+}
+
+pub fn Reader.number(mut r: Reader, v: std.json.Value) -> f64 fails { Misfit } { r.number_or(v, "Expected number")? }
+pub fn Reader.number_or(mut r: Reader, v: std.json.Value, wrong: str) -> f64 fails { Misfit } {
+    r.leave()
+    if v is .Number { value } { r.done(std.num.parse_f64(value.text) ?? std.f64.NAN) } else { fail r.misfit(wrong) }
+}
+
+/// An integer that a float can hold exactly.
+pub fn Reader.whole(mut r: Reader, v: std.json.Value) -> i64 fails { Misfit } { r.whole_or(v, "Expected number", "Expected an integer")? }
+pub fn Reader.whole_or(mut r: Reader, v: std.json.Value, wrong: str, broken: str) -> i64 fails { Misfit } {
+    let x = r.number_or(v, wrong)?
+    if x.floor() == x && x.abs() <= 9007199254740991.0 { x.to_i64() } else { fail r.misfit(broken) }
+}
+
+/// None if there is `null` in place of a value.
+pub fn Reader.unless_null(mut r: Reader, v: std.json.Value) -> Option<view std.json.Value> {
+    if v is .Null { r.done(.None) } else { .Some(v) }
+}
+
+pub fn Reader.items(mut r: Reader, v: std.json.Value) -> [std.json.Value] fails { Misfit } { r.items_or(v, "Expected array")? }
+pub fn Reader.items_or(mut r: Reader, v: std.json.Value, wrong: str) -> [std.json.Value] fails { Misfit } {
+    r.leave()
+    if v is .List { items } {
+        r.path.push(.Item { at: 0 })
+        items.view_of()
+    } else { fail r.misfit(wrong) }
+}
+
+pub fn Reader.object(mut r: Reader, v: std.json.Value) -> view std.json.Value fails { Misfit } { r.object_or(v, "Expected object")? }
+pub fn Reader.object_or(mut r: Reader, v: std.json.Value, wrong: str) -> view std.json.Value fails { Misfit } {
+    r.leave()
+    if v is .Object { .. } { v } else { fail r.misfit(wrong) }
+}
+
+pub fn Reader.field(mut r: Reader, v: std.json.Value, name: str) -> view std.json.Value fails { Misfit } { r.field_or(v, name, "Missing key")? }
+pub fn Reader.field_or(mut r: Reader, v: std.json.Value, name: str, missing: str) -> view std.json.Value fails { Misfit } {
+    r.leave()
+    r.path.push(.Key { name: name.clone() })
+    if v.get_view(name) is .Some(x) { x } else { fail r.misfit(missing) }
+}
+pub fn Reader.optional(mut r: Reader, v: std.json.Value, name: str) -> Option<view std.json.Value> {
+    r.leave()
+    let x = v.get_view(name)
+    if x is .Some(_) { r.path.push(.Key { name: name.clone() }) }
+    x
+}
+
+/// The text in the field that says which case an object is, or none.
+pub fn Reader.tag(r: Reader, v: std.json.Value, name: str) -> str {
+    if v.get_view(name) is .Some(.Str { value }) { value.clone() } else { "" }
+}
+/// An object with `text` in the field `name`.
+pub fn Reader.tagged(mut r: Reader, v: std.json.Value, name: str, text: str, wrong: str) -> view std.json.Value fails { Misfit } {
+    let x = r.object_or(v, wrong)?
+    if x.get_view(name) is .Some(.Str { value }) && value == text { x } else { fail r.misfit(wrong) }
+}
+
+/// The length of a text in UTF-16 units: one for every character, two for those of four bytes.
+pub fn text_length(s: str) -> u64 {
+    let n = std.text.char_count(s)
+    for i in 0..s.len() { if s.byte(i) >= 0xf0 { n += 1 } }
+    n
+}

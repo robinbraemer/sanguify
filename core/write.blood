@@ -26,6 +26,8 @@ pub struct Work {
     pub exact: bool
     /// Does it look something up at a position that may be no whole number?
     pub positions: bool
+    /// Does it read JSON?
+    pub reads: bool
     priv next: u64
     priv file: str
     priv within: str
@@ -42,7 +44,7 @@ pub struct Work {
 
 pub fn Writer.work(c: Writer, f: Function, within: str, next: u64) -> Work {
     let work = Work {
-        uses: Uses.of(c.p, c.w, f), result: f.result.clone(), wanted: Map.new(), refused: [], exact: false, positions: false, next: next, file: f.file.clone(), within: within.clone(),
+        uses: Uses.of(c.p, c.w, f), result: f.result.clone(), wanted: Map.new(), refused: [], exact: false, positions: false, reads: false, next: next, file: f.file.clone(), within: within.clone(),
         parts: Map.new(), wholes: Map.new(), makes: Map.new(), same: Map.new(), counters: Set.new(),
     }
     for x in f.params { work.wanted.insert(x.id, x.name.clone()) }
@@ -55,14 +57,14 @@ priv fn Work.call_names(mut f: Work, e: Expr) {
     each_child(e, { x => f.call_names(x) })
 }
 
-priv fn Work.fresh(mut f: Work, name: str) -> u64 {
+pub fn Work.fresh(mut f: Work, name: str) -> u64 {
     let id = f.next
     f.next += 1
     f.wanted.insert(id, name.clone())
     id
 }
 
-priv fn Work.no(mut f: Work, e: Expr, why: str) { f.refused.push(Refusal { file: f.file.clone(), line: e.line, why: why.clone(), within: f.within.clone() }) }
+pub fn Work.no(mut f: Work, e: Expr, why: str) { f.refused.push(Refusal { file: f.file.clone(), line: e.line, why: why.clone(), within: f.within.clone() }) }
 
 /// Where the value of a piece of code goes. `Unit` means that nobody looks at it. With `tail` the
 /// function ends behind it.
@@ -159,7 +161,7 @@ priv fn Writer.leading(c: Writer, a: Out, b: Out, want: Type) -> Out {
 }
 
 /// A value nothing around it gives a type, such as the receiver of a method.
-priv fn Writer.bare(c: Writer, mut f: Work, e: Expr, want: Type) -> Out { c.closed(c.val(mut f, e, want), want) }
+pub fn Writer.bare(c: Writer, mut f: Work, e: Expr, want: Type) -> Out { c.closed(c.val(mut f, e, want), want) }
 
 // ---------------------------------------------------------------- lines
 
@@ -176,7 +178,7 @@ priv fn opened(o: Out) -> Vec<Out> {
     one(o)
 }
 
-priv fn name(id: u64) -> Out { .Var(id) }
+pub fn name(id: u64) -> Out { .Var(id) }
 
 pub fn Writer.steps(c: Writer, mut f: Work, e: Expr, goal: Goal) -> Vec<Out> {
     let quiet = goal.want is .Unit
@@ -249,6 +251,7 @@ pub fn Writer.steps(c: Writer, mut f: Work, e: Expr, goal: Goal) -> Vec<Out> {
             for x in c.steps(mut f, body, goal) { out.push(x.clone()) }
             if goal.tail { out } else { one(.Block(out)) }
         }
+        .Decode { .. } => c.decode(mut f, e),
         .Provide { layers, body } => one(.Under { head: word("provide { ${std.text.join(layers, ", ")} }"), steps: c.steps(mut f, body, goal) }),
         .Print { text } => {
             let out = opened(c.text(mut f, text, "\n"))
@@ -275,7 +278,7 @@ pub fn Writer.steps(c: Writer, mut f: Work, e: Expr, goal: Goal) -> Vec<Out> {
 /// `of ?? ()`: a failure here changes nothing.
 priv fn ignored(of: Out) -> Out { .Catch { body: one(.Pass(of.clone())), arms: [Way { pattern: .Any, guard: .None, steps: one(word("()")) }] } }
 
-priv fn digits(text: str) -> Out { .Number { text: text.clone(), suffix: "" } }
+pub fn digits(text: str) -> Out { .Number { text: text.clone(), suffix: "" } }
 
 pub fn element(t: Type) -> Type {
     match t {
@@ -380,7 +383,7 @@ priv fn alike(a: Expr, b: Expr) -> bool {
     }
 }
 
-priv fn sign(op: Op) -> str {
+pub fn sign(op: Op) -> str {
     match op {
         .Add => "+",
         .Subtract => "-",

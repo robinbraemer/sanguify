@@ -23,11 +23,23 @@ export interface Layer { readonly name: string; readonly service: string; readon
 export interface Program {
   readonly name: string; readonly native: boolean; readonly types: ReadonlyArray<TypeDecl>; readonly services: ReadonlyArray<Service>
   readonly layers: ReadonlyArray<Layer>; readonly functions: ReadonlyArray<Function>
+  /** How records are read from JSON. */
+  readonly readers: ReadonlyArray<JsonReader>
   /** Functions of the program that somebody wrote in Blood. */
   readonly written: ReadonlyArray<Written>; readonly next: number
 }
 /** The signature of a function written in Blood, with the types as they stand there. */
 export interface Written { readonly name: string; readonly takes: ReadonlyArray<string>; readonly changes: ReadonlyArray<boolean>; readonly gives: string; readonly needs: ReadonlyArray<string>; readonly fails: ReadonlyArray<string> }
+
+/** Reads the type `ty` from an object. A union has several cases, and the field `tag` says which one it is. */
+export interface JsonReader { readonly name: string; readonly ty: Type; readonly tag: { readonly name: string; readonly wrong: string } | null; readonly cases: ReadonlyArray<Fields> }
+/** `before` is looked at and forgotten: a tag that is always the same. */
+export interface Fields { readonly name: string; readonly before: ReadonlyArray<Entry>; readonly fields: ReadonlyArray<Entry> }
+/** `missing` is said if the field isn't there. Without that it is optional. */
+export interface Entry { readonly name: string; readonly missing: string | null; readonly want: Want }
+/** What a value in JSON has to be, and what is said if it isn't. The checks run in order. */
+export interface Want { readonly what: "Text" | "Number" | "Bool" | { readonly List: { readonly of: Want } } | { readonly Read: { readonly reader: string; /** A field that has to say that it is this one before anything else is looked at. */ readonly only: { readonly name: string; readonly text: string; readonly wrong: string } | null } } | { readonly Maybe: { readonly of: Want } }; readonly wrong: string; readonly checks: ReadonlyArray<{ readonly rules: ReadonlyArray<Rule>; readonly wrong: string }> }
+export type Rule = "Whole" | "Finite" | { readonly [K in "Than" | "Length" | "Characters"]?: { readonly op: Op; readonly to: string } } | { readonly OneOf: { readonly texts: ReadonlyArray<string> } }
 
 export interface Expr { readonly id: number; readonly line: number; readonly ty: Type; readonly kind: Kind }
 export interface Given { readonly name: string; readonly value: Expr }
@@ -54,6 +66,7 @@ interface Kinds {
   Print: { text: Expr }; Fail: { error: Expr }; Attempt: { body: Expr; handlers: ReadonlyArray<Handler>; rest: "Pass" | { readonly Cover: { readonly value: Expr } } }
   Retry: { times: Expr; body: Expr }; Finally: { action: Expr; body: Expr }; Provide: { layers: ReadonlyArray<string>; body: Expr }; Sleep: { milliseconds: Expr }
   Together: { parts: ReadonlyArray<Expr> }; EachTogether: { of: Expr; bind: Param; body: Expr; limit: Expr | null }; Race: { first: Expr; second: Expr }
+  Decode: { text: Expr; want: Want; invalid: string; error: string }
 }
 export type Kind = "Unit" | "None" | "Break" | "Continue" | { readonly [K in keyof Kinds]: { readonly [P in K]: Readonly<Kinds[K]> } }[keyof Kinds]
 
@@ -65,7 +78,7 @@ export interface Signature {
   readonly fails: ReadonlyArray<string>; readonly needs: ReadonlyArray<string>; readonly prints: boolean
 }
 export interface Converted {
-  readonly text: string; readonly exact: boolean; readonly refused: ReadonlyArray<Refusal>
+  readonly text: string; readonly exact: boolean; readonly reads: boolean; readonly refused: ReadonlyArray<Refusal>
   readonly types: ReadonlyArray<TypeDecl>; readonly functions: ReadonlyArray<Signature>
   /** Functions that are still to write, and how they have to begin. */
   /** Functions written in Blood that don't fit the program any more. */

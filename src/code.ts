@@ -392,7 +392,7 @@ export abstract class Code extends Types {
   }
   /** The only other case of a union. */
   private leftOver(of: ts.Expression, tag: string): string | undefined {
-    const t = this.t(of), others = this.isTagged(t) ? t.types.map((m) => this.tag(m)).filter((x) => x !== tag) : []
+    const t = this.wide(this.checker.getTypeAtLocation(of)), others = this.isTagged(t) ? t.types.map((m) => this.tag(m)).filter((x) => x !== tag) : []
     return others.length === 1 ? others[0] : undefined
   }
   /** Asks and goes on with `yes` or `no`. With `keep`, what `yes` learns stays known. */
@@ -417,9 +417,20 @@ export abstract class Code extends Types {
       if (other && there) this.known.set(this.placed(x), () => { used = true; return there() })
       return { body: gone(), pattern: other?.pattern }
     })
-    const arms: Arm[] = [{ pattern, body: first }, { pattern: used ? second.pattern! : test.tag !== undefined ? "Any" : "None", body: second.body }]
-    return this.node(at, ty === "Never" ? ty : arms.every((a) => a.body.ty === "Never") ? "Never" : ty, { Match: { of: on, arms } })
+    // `else if` with the next case of the same union belongs to the same match
+    const only = (e: Expr): Expr => { const b = (e.kind as { Block?: { steps: ReadonlyArray<Expr> } }).Block; return b?.steps.length === 1 ? only(b.steps[0]!) : e }
+    const body = only(second.body), place = test.tag !== undefined && this.isPlace(x) ? this.placed(x) : undefined, same = place !== undefined && this.matches.get(body.kind) === place
+    const arms: ReadonlyArray<Arm> = [{ pattern, body: first }, ...same ? (body.kind as { Match: { arms: ReadonlyArray<Arm> } }).Match.arms : [{ pattern: used ? second.pattern! : test.tag !== undefined ? "Any" as const : "None" as const, body: second.body }]]
+    const e = this.node(at, ty === "Never" ? ty : arms.every((a) => a.body.ty === "Never") ? "Never" : ty, { Match: { of: on, arms } })
+    if (place !== undefined) this.matches.set(e.kind, place)
+    if (same) this.open.delete(body.kind)
+    if (test.tag !== undefined && arms.at(-1)!.pattern !== "Any" && this.isTagged(this.t(x)) && arms.length < (this.t(x) as ts.UnionType).types.length) this.open.set(e.kind, at)
+    return e
   }
+  /** What a match over the cases of a union looks at. */
+  private readonly matches = new Map<Kind, string>()
+  /** Matches without the cases that were ruled out before them. */
+  protected open = new Map<Kind, ts.Node>()
   /** A condition for a branch. What it checks is known afterwards. */
   private branchCond(e: ts.Expression): Expr {
     const x = this.strip(e), test = this.test(x)
@@ -636,6 +647,8 @@ export abstract class Code extends Types {
     const r = this.inline(f, isLambda(f) ? args.slice(0, f.parameters.length) : args, body)
     return steps.length > 0 ? this.block(x, [...steps, r]) : { ...r, ty: r.ty === "Never" ? "Never" : this.isUnit(to) ? "Unit" : r.ty }
   }
+  /** The schema of a function that comes from `Schema.decode..`. */
+  protected abstract decoder(n: ts.Expression | undefined): ts.Expression | undefined
   protected typeParameters(d: ts.Node): ReadonlyArray<ts.TypeParameterDeclaration> {
     const f = this.lambdaOf(d) ?? d
     return (ts.isFunctionLike(f) ? (f as ts.SignatureDeclaration).typeParameters : undefined) ?? []
@@ -643,7 +656,7 @@ export abstract class Code extends Types {
   /** What a call runs: the function in these files, seen through `Effect.fn`. */
   callee(n: ts.CallExpression): ts.Node | undefined {
     const v = this.meant(n.expression)?.valueDeclaration
-    return v && this.isReadable(v) && (this.lambdaOf(v) || ts.isFunctionDeclaration(v) || ts.isVariableDeclaration(v) && this.effectFn(v.initializer)) ? v : undefined
+    return v && this.isReadable(v) && (this.lambdaOf(v) || ts.isVariableDeclaration(v) && this.inFiles(v) && this.decoder(v.initializer) || ts.isFunctionDeclaration(v) || ts.isVariableDeclaration(v) && this.effectFn(v.initializer)) ? v : undefined
   }
   private call(x: ts.CallExpression, want: ts.Type): Expr {
     if ([x.expression, ...x.arguments].some((e) => this.isRegex(ts.isPropertyAccessExpression(e) ? e.expression : e))) return this.no(x, "regular expression")

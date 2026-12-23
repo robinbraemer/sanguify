@@ -75,7 +75,7 @@ pub fn one(o: Out) -> Vec<Out> {
 
 // ---------------------------------------------------------------- names
 
-const RESERVED: str = " test type match in is fn move mut view loop fail fails needs provide layer service struct enum const let pub priv scope fork all race try catch defer errdefer as from where impl trait linear str bool break continue return if else for while region recur assert bundle requires ensures use mod self quote true false std exact main "
+const RESERVED: str = " test type match in is fn move mut view loop fail fails needs provide layer service struct enum const let pub priv scope fork all race try catch defer errdefer as from where impl trait linear str bool break continue return if else for while region recur assert bundle requires ensures use mod self quote true false std exact library main "
 
 /// `unitPrice` becomes `unit_price`.
 pub fn snake(name: str) -> str {
